@@ -1847,7 +1847,8 @@ function stashCard(st: StashItem){
    stash@{n} shifts, a PR's votes change), or go back to the selected commit
    when what it showed is gone (stash dropped, PR completed). */
 function refreshCard(){
-  const d = detailFor; if (!d || !d.card) return;
+  // The WIP card follows work_status (applyWip), not these lists.
+  const d = detailFor; if (!d || !d.card || d.card === 'wip') return;
   const now = d.card === 'stash' ? stashes.find(x => x.key === d.key) : prs.items.find(x => x.key === d.key);
   const cur = S.commits[sel];
   if (!now) { if (cur) renderDetail(cur); else { detailFor = null; detail.innerHTML = ''; } }
