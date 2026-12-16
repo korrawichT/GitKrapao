@@ -122,6 +122,13 @@ struct CommitDetail {
     add: u64,
     #[cfg_attr(test, ts(type = "number"))]
     del: u64,
+    /// Who made the commit object (%cn, %ce): another person than the author
+    /// after a squash, cherry-pick or rebase by someone else.
+    committer: String,
+    committer_email: String,
+    /// Committer time (%ct), Unix seconds.
+    #[cfg_attr(test, ts(type = "number"))]
+    committer_time: i64,
 }
 
 /// A local branch and how it compares with its upstream.
@@ -372,12 +379,24 @@ fn list_refs(repo: &Path, d: &GitDirs) -> Result<Refs, String> {
     Ok(Refs { refs, head_ref, head_sha })
 }
 
-/// Parses `git show --format=%B%x1e --raw --numstat -z`: the message, then
+/// Parses commit_detail's `git show --format=%cn%x00%ce%x00%ct%x00%B%x1e
+/// --raw --numstat -z`: the committer's name, email and time, each ended by
+/// a NUL (none of them can hold one), then what `parse_changes` reads.
+fn parse_detail(out: &[u8]) -> CommitDetail {
+    let mut parts = out.splitn(4, |&b| b == 0);
+    let mut field = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+    let (committer, committer_email, time) = (field(), field(), field());
+    let rest = parts.next().unwrap_or_default();
+    CommitDetail { committer, committer_email, committer_time: time.parse().unwrap_or(0), ..parse_changes(rest) }
+}
+
+/// Parses the rest (`%B%x1e --raw --numstat -z`): the message, then
 /// one raw record per file (":modes shas STATUS\0path\0[dest\0]"), then one
 /// numstat record per file in the same order ("add\tdel\tpath\0", or
 /// "add\tdel\t\0src\0dest\0" for a rename). Paths are taken by position, so
 /// names with tabs, colons or newlines cannot be mistaken for headers.
-fn parse_detail(out: &[u8]) -> CommitDetail {
+/// The committer fields are left empty for parse_detail to fill.
+fn parse_changes(out: &[u8]) -> CommitDetail {
     let split = out.iter().position(|&b| b == RS).unwrap_or(out.len());
     let body = String::from_utf8_lossy(&out[..split]).trim_end().to_string();
     let rest = out.get(split + 1..).unwrap_or(&[]);
@@ -419,7 +438,7 @@ fn parse_detail(out: &[u8]) -> CommitDetail {
     }
     let total_files = files.len();
     files.truncate(MAX_FILES);
-    CommitDetail { body, files, total_files, add, del }
+    CommitDetail { body, files, total_files, add, del, committer: String::new(), committer_email: String::new(), committer_time: 0 }
 }
 
 /// Reads git's stdout to the end on its own thread, so git finishes as fast
@@ -744,37 +763,39 @@ async fn history_page(gen: u64, start: usize, count: usize, state: State<'_, App
     .map_err(|e| e.to_string())?
 }
 
-/// Full message and changed files of one commit, fetched when it is
-/// selected. Merges are compared with their first parent.
+/// Full message, committer and changed files of one commit, fetched when it
+/// is selected. Merges are compared with their first parent.
 #[tauri::command]
 async fn commit_detail(path: String, sha: String) -> Result<CommitDetail, String> {
-    if !is_sha(&sha) {
+    let repo = PathBuf::from(&path);
+    tauri::async_runtime::spawn_blocking(move || commit_detail_in(&repo, &sha))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn commit_detail_in(repo: &Path, sha: &str) -> Result<CommitDetail, String> {
+    if !is_sha(sha) {
         return Err(format!("not a commit id: {sha}"));
     }
-    let repo = PathBuf::from(&path);
-    tauri::async_runtime::spawn_blocking(move || {
-        let out = git_command(
-            &repo,
-            &[
-                "show", "--no-color",
-                // Never run diff drivers or textconv programs named in a repo's config.
-                "--no-ext-diff", "--no-textconv",
-                "--diff-merges=first-parent", "-M",
-                "--format=%B%x1e", "--raw", "--numstat", "-z",
-                &sha,
-            ],
-        )
-        .stdin(Stdio::null())
-        .output()
-        .map_err(spawn_error)?;
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if msg.is_empty() { "git show exited with an error.".into() } else { msg });
-        }
-        Ok(parse_detail(&out.stdout))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let out = git_command(
+        repo,
+        &[
+            "show", "--no-color",
+            // Never run diff drivers or textconv programs named in a repo's config.
+            "--no-ext-diff", "--no-textconv",
+            "--diff-merges=first-parent", "-M",
+            "--format=%cn%x00%ce%x00%ct%x00%B%x1e", "--raw", "--numstat", "-z",
+            sha,
+        ],
+    )
+    .stdin(Stdio::null())
+    .output()
+    .map_err(spawn_error)?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() { "git show exited with an error.".into() } else { msg });
+    }
+    Ok(parse_detail(&out.stdout))
 }
 
 /* ---------- work in progress (uncommitted changes) ---------- */
@@ -1592,11 +1613,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Real `git show` output for a commit that adds, modifies, deletes and
-    // renames files, including a binary file, a Thai path and a space.
+    // Real `git show` output (from `%B%x1e` on, the part parse_changes reads)
+    // for a commit that adds, modifies, deletes and renames files, including
+    // a binary file, a Thai path and a space.
     #[test]
     fn parses_every_kind_of_change() {
-        let d = parse_detail(include_bytes!("../tests/fixtures/show-many-kinds.bin"));
+        let d = parse_changes(include_bytes!("../tests/fixtures/show-many-kinds.bin"));
         assert!(d.body.starts_with("Second: many kinds of change\n\nBody line 1"));
         assert!(d.body.ends_with("- bullet สอง ภาษาไทย"));
         let got: Vec<_> = d.files.iter()
@@ -1615,7 +1637,7 @@ mod tests {
 
     #[test]
     fn merge_against_first_parent() {
-        let d = parse_detail(include_bytes!("../tests/fixtures/show-merge.bin"));
+        let d = parse_changes(include_bytes!("../tests/fixtures/show-merge.bin"));
         assert_eq!(d.body, "Merge side");
         assert_eq!(d.files.len(), 1);
         assert_eq!((d.files[0].status.as_str(), d.files[0].path.as_str(), d.files[0].add), ("A", "side.txt", Some(1)));
@@ -1623,8 +1645,103 @@ mod tests {
 
     #[test]
     fn empty_commit_has_no_files() {
-        let d = parse_detail(b"Only a message\n\x1e\0");
+        let d = parse_detail(b"T\0t@t\01700000000\0Only a message\n\x1e\0");
+        assert_eq!((d.committer.as_str(), d.committer_email.as_str(), d.committer_time), ("T", "t@t", 1700000000));
         assert_eq!((d.body.as_str(), d.files.len(), d.total_files), ("Only a message", 0, 0));
+    }
+
+    // commit_detail against a real repo: a commit whose committer is not its
+    // author (a squash or cherry-pick by someone else; Thai committer name),
+    // with file changes, so the committer fields ahead of the message must
+    // leave the message and the file list intact. A plain commit reports its
+    // committer too.
+    #[test]
+    fn commit_detail_reports_the_committer() {
+        let dir = std::env::temp_dir().join(format!("gitkrapao-detail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("empty-global");
+        std::fs::write(&global, "").unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str], env: &[(&str, &str)]| {
+            let mut a = vec!["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false"];
+            a.extend(args);
+            let mut cmd = git_command(&repo, &a);
+            cmd.env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1").envs(env.iter().copied());
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let write = |name: &str, body: &str| std::fs::write(repo.join(name), body).unwrap();
+        run(&["init", "-q", "-b", "main"], &[]);
+        write("a.txt", "one\n");
+        run(&["add", "-A"], &[]);
+        run(&["commit", "-q", "-m", "root"], &[]);
+        let root = run(&["rev-parse", "HEAD"], &[]);
+        write("a.txt", "one\ntwo\n");
+        write("ไฟล์ ไทย.txt", "x\n");
+        run(&["add", "-A"], &[]);
+        run(&["commit", "-q", "-m", "feat: squash\n\nBody line"], &[
+            ("GIT_AUTHOR_NAME", "Alice"), ("GIT_AUTHOR_EMAIL", "alice@example.com"), ("GIT_AUTHOR_DATE", "1700000000 +0700"),
+            ("GIT_COMMITTER_NAME", "สมชาย ทดสอบ"), ("GIT_COMMITTER_EMAIL", "somchai@example.com"), ("GIT_COMMITTER_DATE", "1700000600 +0700"),
+        ]);
+        let squash = run(&["rev-parse", "HEAD"], &[]);
+
+        let d = commit_detail_in(&repo, &squash).unwrap();
+        assert_eq!((d.committer.as_str(), d.committer_email.as_str(), d.committer_time), ("สมชาย ทดสอบ", "somchai@example.com", 1700000600));
+        assert_eq!(d.body, "feat: squash\n\nBody line");
+        let got: Vec<_> = d.files.iter().map(|f| (f.status.as_str(), f.path.as_str(), f.add, f.del)).collect();
+        assert_eq!(got, vec![("M", "a.txt", Some(1), Some(0)), ("A", "ไฟล์ ไทย.txt", Some(1), Some(0))]);
+        assert_eq!((d.total_files, d.add, d.del), (2, 2, 0));
+
+        let r = commit_detail_in(&repo, &root).unwrap();
+        assert_eq!((r.committer.as_str(), r.committer_email.as_str(), r.body.as_str()), ("t", "t@t", "root"));
+        assert!(commit_detail_in(&repo, "not-a-sha").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A repo's config cannot make commit_detail verify a signature
+    // (git_command's `-c log.showSignature=false`): log.showSignature would
+    // run gpg.program, which the same config can name, and print gpg's lines
+    // ahead of the format, into the committer.
+    #[test]
+    fn commit_detail_never_verifies_signatures() {
+        let dir = std::env::temp_dir().join(format!("gitkrapao-detail-gpg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("empty-global");
+        std::fs::write(&global, "").unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = git_command(&repo, args);
+            cmd.env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1");
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        let tree = run(&["hash-object", "-t", "tree", "-w", "--stdin"]); // empty tree (stdin is null)
+        let obj = dir.join("signed.txt");
+        std::fs::write(&obj, format!("tree {tree}\nauthor A <a@a> 1700000000 +0000\ncommitter C <c@c> 1700000060 +0000\n\
+            gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nsigned\n")).unwrap();
+        let sha = run(&["hash-object", "-t", "commit", "-w", &obj.to_string_lossy()]);
+        let marker = dir.join("gpg-ran").to_string_lossy().replace('\\', "/");
+        let gpg = dir.join("gpg.sh");
+        std::fs::write(&gpg, format!("#!/bin/sh\necho 'gpg: Signature made' >&2\ntouch '{marker}'\nexit 1\n")).unwrap();
+        run(&["config", "log.showSignature", "true"]);
+        run(&["config", "gpg.program", &gpg.to_string_lossy().replace('\\', "/")]);
+        // A plain git (without git_command's overrides) does run it.
+        let plain = Command::new("git").arg("-C").arg(&repo).args(["show", "-s", "--format=%cn", &sha])
+            .env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(plain.status.success() && Path::new(&marker).exists(), "the setup makes git show run gpg.program");
+        std::fs::remove_file(&marker).unwrap();
+
+        let d = commit_detail_in(&repo, &sha).unwrap();
+        assert!(!Path::new(&marker).exists(), "gpg.program never ran");
+        assert_eq!((d.committer.as_str(), d.committer_email.as_str(), d.body.as_str()), ("C", "c@c", "signed"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

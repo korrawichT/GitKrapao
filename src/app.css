@@ -186,6 +186,8 @@ canvas.graph{position:absolute;z-index:2;pointer-events:none}
 .d-av{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-weight:600;font-size:13px;flex:none}
 .d-name{font-weight:500}
 .d-mail{color:var(--text-3);font-size:12px;word-break:break-all}
+.d-committer{color:var(--text-3);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.d-cname{color:var(--text-2);font-weight:500}
 .d-meta{display:grid;grid-template-columns:72px 1fr;gap:9px 10px;margin:0;font-size:12.5px}
 .d-meta dt{color:var(--text-3)}
 .d-meta dd{margin:0;min-width:0;word-break:break-all}

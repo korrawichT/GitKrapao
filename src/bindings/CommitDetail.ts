@@ -9,4 +9,13 @@ body: string, files: Array<FileChange>,
 /**
  * Number of changed files; can exceed `files.len()` (see MAX_FILES).
  */
-totalFiles: number, add: number, del: number, };
+totalFiles: number, add: number, del: number, 
+/**
+ * Who made the commit object (%cn, %ce): another person than the author
+ * after a squash, cherry-pick or rebase by someone else.
+ */
+committer: string, committerEmail: string, 
+/**
+ * Committer time (%ct), Unix seconds.
+ */
+committerTime: number, };

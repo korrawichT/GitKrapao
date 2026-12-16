@@ -814,7 +814,7 @@ function renderDetail(c: Commit){
     + `<h2 class="d-subject">${esc(c.subject)}</h2>`
     + '<div id="dBody"></div>'
     + (c.groups.length ? `<div class="d-refs">${c.groups.map(g => pill(g, col)).join('')}</div>` : '')
-    + `<div class="d-person"><span class="d-av" style="background:${col};color:${textOn(col)}">${esc(initials(c.author))}</span><div><div class="d-name">${esc(c.author)}</div><div class="d-mail">${esc(c.email)}</div></div></div>`
+    + `<div class="d-person"><span class="d-av" style="background:${col};color:${textOn(col)}">${esc(initials(c.author))}</span><div><div class="d-name">${esc(c.author)}</div><div class="d-mail">${esc(c.email)}</div><div id="dCommitter"></div></div></div>`
     + `<dl class="d-meta"><dt>Date</dt><dd>${esc(absDate(c.time))} <span class="muted">(${esc(rel(c.time))})</span></dd>`
     + `<dt>SHA</dt><dd><code>${esc(c.hash)}</code></dd>`
     + `<dt>Parents</dt><dd>${c.parents.length ? c.parents.map(hashLink).join('') : '<span class="muted">None, this is a root commit</span>'}</dd>`
@@ -858,6 +858,8 @@ function fillDetail(c: DetailSource, d: CommitDetail){
   const cut = d.body.search(/\n\s*\n/);
   const rest = cut < 0 ? '' : d.body.slice(cut).trim();
   body.innerHTML = rest ? `<div class="d-body">${esc(rest)}</div>` : '';
+  const who = document.querySelector<HTMLElement>('#dCommitter');
+  if (who && c.card !== 'stash') who.innerHTML = committerLine(c, d);
   panelFiles = d.files.map(f => ({ kind: 'commit' as const, sha: c.hash, path: f.path, oldPath: f.oldPath, status: f.status }));
   if (!d.totalFiles) { box.innerHTML = '<p class="muted">No file changes</p>'; return; }
   box.innerHTML =
@@ -868,6 +870,18 @@ function fillDetail(c: DetailSource, d: CommitDetail){
     + `<ul class="d-file-list">${d.files.map(fileRow).join('')}</ul>`
     + (d.totalFiles > d.files.length ? `<p class="muted note">and ${(d.totalFiles - d.files.length).toLocaleString('en')} more files</p>` : '');
   markDiffRow();
+}
+/* The committer, under the author, when another person made the commit (a
+   squash, cherry-pick or rebase by someone else): neither the name (letter
+   case and spacing aside) nor the email (letter case aside) matches. An
+   answer without the fields (an older backend) shows nothing. */
+const foldId = (s: string) => String(s || '').normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+function committerLine(c: Commit, d: CommitDetail){
+  const name = foldId(d.committer), mail = foldId(d.committerEmail);
+  if (!name || name === foldId(c.author) || (mail && mail === foldId(c.email))) return '';
+  const who = d.committer.trim() + (mail ? ` <${d.committerEmail.trim()}>` : '');
+  const tip = who + (d.committerTime ? `\ncommitted ${absDate(d.committerTime)}` : '');
+  return `<div class="d-committer" title="${esc(tip)}">Committed by <span class="d-cname">${esc(d.committer.trim())}</span></div>`;
 }
 function fileRow(f: FileChange, i: number){
   const slash = f.path.lastIndexOf('/');

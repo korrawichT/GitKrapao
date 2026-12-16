@@ -166,8 +166,9 @@ A Git GUI built with Tauri (Rust + TypeScript), using pnpm.
 - Colors are `--sx-*` tokens (light and both dark blocks). Tests: text of every rendered line equals the patch; multi-line comment state; hunks starting inside a Markdown fence and a Python docstring; old/new side separation (unified and split); markup in a file renders as text with no elements created; C#/Python/JSON samples; a 20,000-line file in full.
 
 ## Commit details (commit_detail)
-- Fetched when a commit is selected, via `git show --raw --numstat -z` (merges compared with the first parent). Always pass `--no-ext-diff --no-textconv` so a repo's config can never make it run external programs.
-- `parse_detail` reads paths by position (not by content). Unit tests use real output in `src-tauri/tests/fixtures/` (`cargo test --lib`).
+- Fetched when a commit is selected, via `git show --format=%cn%x00%ce%x00%ct%x00%B%x1e --raw --numstat -z` (merges compared with the first parent; `commit_detail_in` is the blocking part, which the tests call too). Always pass `--no-ext-diff --no-textconv` so a repo's config can never make it run external programs. `git_command`'s `-c log.showSignature=false` matters here too: a repo's log.showSignature would run its gpg.program on a signed commit and print gpg's lines ahead of the committer (test `commit_detail_never_verifies_signatures`).
+- `parse_detail` reads the committer's name, email and time (each ended by a NUL, which none of them can hold), `parse_changes` the rest, with paths by position (not by content). `parse_changes`'s unit tests use real output in `src-tauri/tests/fixtures/` (`cargo test --lib`); `commit_detail_reports_the_committer` runs the command's own arguments on a temp repo.
+- The card names the committer under the author ("Committed by X" in `#dCommitter`, the email and commit date in its tooltip) only when it is another person, as after a squash or cherry-pick by someone else: neither the name (letter case and spacing aside) nor the email (letter case aside) matches the author's (`committerLine`). The graph node's initials stay the author's. An answer without the fields (an older backend, the other suites' fakes) shows nothing. Test: `tests/ui/committer.suite.mjs` (also on the production bundle).
 - The JS side waits 100 ms before fetching (for fast arrow-key browsing) and caches 300 commits.
 
 ## Test data
