@@ -249,6 +249,9 @@ dialog.modal::backdrop{background:rgba(10,14,20,.55)}
 .menu-item .n,.recent-item .n{font-weight:500}
 .menu-item .p,.recent-item .p{font-size:11px;color:var(--text-3);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .menu hr{border:0;border-top:1px solid var(--border);margin:4px 0}
+/* Up to RECENT_MAX repos: the list scrolls inside the menu, which stays inside the window */
+.recent-menu{display:flex;flex-direction:column;max-height:min(600px,70vh)}
+.recent-menu .menu-scroll{overflow-y:auto;overscroll-behavior:contain}
 .menu .hint{padding:8px 10px;color:var(--text-3);font-size:12px}
 .ctx-menu{position:fixed;top:0;left:0;min-width:190px;max-width:min(300px,90vw)}
 .ctx-menu:focus{outline:none}
@@ -262,7 +265,9 @@ dialog.modal::backdrop{background:rgba(10,14,20,.55)}
 .undo-bar>span{flex:1;min-width:0;overflow-wrap:anywhere}
 .undo-bar .icon-btn{width:24px}
 .undo-bar .btn:disabled{opacity:.55;cursor:default}
-.empty-state{position:absolute;inset:0;z-index:10;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center}
+/* safe center: a recent list taller than the window scrolls from the logo down instead of pushing it above the top */
+.empty-state{position:absolute;inset:0;z-index:10;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:safe center;overflow-y:auto;gap:10px;padding:24px;text-align:center}
+.empty-state>*{flex-shrink:0}   /* else a long list squeezes the logo to nothing and the Open button flat */
 .empty-state h2{margin:8px 0 0;font-size:18px;font-weight:600}
 .empty-state p{margin:0 0 6px;color:var(--text-2);max-width:42ch;line-height:1.5}
 .recent-list{margin-top:14px;width:min(420px,100%);display:flex;flex-direction:column;gap:2px}

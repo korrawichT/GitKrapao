@@ -2271,11 +2271,13 @@ function stopHistory(gen = startedGen){
   invoke('stop_history', { gen }).catch(() => {});
 }
 
-function recentList(){ return lsJSON<Pick<RepoInfo, 'path' | 'name'>[]>('lanes.recent', []).filter(r => r && r.path); }
+// Repos kept in lanes.recent, newest first; the empty page and the repo name's menu list them all.
+const RECENT_MAX = 20;
+function recentList(){ return lsJSON<Pick<RepoInfo, 'path' | 'name'>[]>('lanes.recent', []).filter(r => r && r.path).slice(0, RECENT_MAX); }
 function addRecent(info: RepoInfo){
   const list = recentList().filter(r => r.path !== info.path);
   list.unshift({ path: info.path, name: info.name });
-  lsSet('lanes.recent', JSON.stringify(list.slice(0, 8)));
+  lsSet('lanes.recent', JSON.stringify(list.slice(0, RECENT_MAX)));
 }
 function forgetRecent(path: string){ lsSet('lanes.recent', JSON.stringify(recentList().filter(r => r.path !== path))); }
 
@@ -2284,9 +2286,12 @@ function recentButtons(cls: string, attrs = ''){
 }
 function showEmpty(){
   tabBusy.hidden = true; tabLoading.hidden = true;
-  $('#emptyState').hidden = false;
+  const es = $('#emptyState'), was = es.hidden;
+  es.hidden = false;
   const items = recentButtons('recent-item');
   $('#emptyRecent').innerHTML = items ? `<div class="t">Recent</div>${items}` : '';
+  // Hiding keeps the scroll position: coming back (a new tab, the last tab closed) starts at the logo.
+  if (was) es.scrollTop = 0;
 }
 
 /* The repo of the active tab has an operation (fetch, switch, create) running (its lock key, so
@@ -3000,7 +3005,8 @@ function toggleMenu(){
   // While an operation runs here, nothing may replace this tab's repo.
   const off = opOff(), dis = off ? ' disabled' : '';
   const items = recentButtons('menu-item', dis);
-  menu.innerHTML = (off ? `<div class="hint">${esc(off)}</div>` : '') + (items || '<div class="hint">No recent repositories</div>')
+  // Only the list scrolls: the hint and "Open another repository…" stay in view.
+  menu.innerHTML = (off ? `<div class="hint">${esc(off)}</div>` : '') + (items ? `<div class="menu-scroll">${items}</div>` : '<div class="hint">No recent repositories</div>')
     + `<hr><button class="menu-item" data-action="open"${dis}><span class="n">Open another repository…</span></button>`;
   menu.hidden = false; $('#repoBtn').setAttribute('aria-expanded', 'true');
 }
