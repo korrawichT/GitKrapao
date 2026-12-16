@@ -2,7 +2,7 @@
 
 A desktop Git client built around a clear commit graph. Every branch gets its own lane, merges are drawn, and large repositories stay smooth.
 
-> It changes a repository only when you ask: **Fetch**, **Switch branch**, **Create**, **Rename** or **Delete** a branch, **Create** or **Delete** a tag. It never commits, merges or rebases for you. It pushes only when you confirm deleting a tag on origin.
+> It changes a repository only when you ask: **Fetch**, **Pull** (fast-forward only), **Switch branch**, **Create**, **Rename** or **Delete** a branch, **Create** or **Delete** a tag. It never commits, merges or rebases for you. It pushes only when you confirm deleting a tag on origin.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/graph-dark.png">
@@ -17,6 +17,7 @@ A desktop Git client built around a clear commit graph. Every branch gets its ow
 - **Tabs:** one repository per tab, restored on the next start. Only the active tab is loaded.
 - **Left panel:** local and remote branches with ahead/behind, stashes, and Azure DevOps pull requests.
 - **Fetch:** `git fetch --all --prune`, only when you press it. It never deletes or overwrites a local branch or tag.
+- **Pull:** fast-forward only. It fetches the upstream's remote, then moves the checked-out branch forward if it is only behind. A branch with commits of its own is left as it is, and uncommitted changes in the way are stashed only if you agree.
 - **Switch branch:** double-click a branch. Uncommitted changes are never lost; the app offers to stash them first.
 - **Create branch or tag:** right-click a commit. Names are checked as you type, and nothing is pushed.
 - **Rename and delete branch, delete tag:** local only. Deleting warns how many commits would be left on no branch. Two names that differ only in letter case are refused, because Windows stores them as one file.
@@ -48,6 +49,7 @@ For pull requests, install the [Azure CLI](https://learn.microsoft.com/cli/azure
 | Go to tab 1–8 / the last tab | `Ctrl 1`–`8` / `Ctrl 9` |
 | Full reload | `Ctrl R` or `F5` |
 | Fetch | `Ctrl Shift F` |
+| Pull (fast-forward only) | `Ctrl Shift L` |
 | Show/hide the left panel | `Ctrl B` |
 | Move between commits | `↑` `↓` or `J` `K`, `Home` / `End` |
 | Search | `/`, then type; `Enter` jumps to the next match |
@@ -61,7 +63,7 @@ On macOS use `⌘` instead of `Ctrl`, except for `Ctrl Tab` / `Ctrl Shift Tab`.
 
 - The app only runs your own `git` command. There is no server and no telemetry; your code never leaves your machine.
 - It goes online in three cases:
-  - **Fetch**, only when you press it, with your own git credentials.
+  - **Fetch** and **Pull**, only when you press them, with your own git credentials. Pull contacts only the remote of the branch's upstream.
   - **Deleting a tag on origin**, only after you confirm a dialog that shows the URL.
   - **Pull requests**, through `az` and the account you signed in with.
 - It stores no tokens or passwords.
@@ -114,6 +116,7 @@ src/                    UI source; scripts/web.mjs bundles it into dist/
 src-tauri/
   src/lib.rs            Rust commands that run git and hand data to the UI
   src/fetch.rs          fetch, the trust check and the time limit for git
+  src/pull.rs           pull: fetch the upstream's remote, then fast-forward
   src/switch.rs         switch branch, fast-forward and stash
   src/create.rs         create a branch or tag at a commit
   src/refedit.rs        rename a branch, delete a branch or tag, and Undo
@@ -141,7 +144,7 @@ The project used to be called `lanes`. Two internal names keep it on purpose: th
 | `cargo metadata ... program not found` during `pnpm run dev` | The VS Code terminal has the PATH from before Rust was installed. Close every VS Code window and reopen it. |
 | `link: extra operand` | MSVC's `link.exe` was not found, so Git's `link` ran. Install the "Desktop development with C++" workload. |
 | PRs say "Sign in first" | Run `az login` in a terminal, then press Refresh. |
-| Fetch says "Authentication failed" or times out | The app never shows git's password prompt. For HTTPS, run `git fetch` once in a terminal so Git Credential Manager saves your sign-in. For SSH, start ssh-agent and `ssh-add` your key. |
+| Fetch or Pull says "Authentication failed" or times out | The app never shows git's password prompt. For HTTPS, run `git fetch` once in a terminal so Git Credential Manager saves your sign-in. For SSH, start ssh-agent and `ssh-add` your key. |
 | Switch asks to stash | Switching would overwrite uncommitted changes. Choose **Stash and switch**, or **Cancel** and commit them first. |
 
 ## Contributing

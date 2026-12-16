@@ -32,6 +32,8 @@ export interface Commands {
   repo_fingerprint: { args: { path: string }; result: string | null };
   /** Rejects with 'busy' when an operation already runs in the repo. */
   fetch: { args: { path: string }; result: GitResult };
+  /** Fetches the upstream's remote, then fast-forwards the checked-out branch. Rejects with 'busy' like fetch. */
+  pull: { args: { path: string }; result: GitResult };
   list_remotes: { args: { path: string }; result: string[] };
   /** target: refs/heads/x or refs/remotes/<remote>/x. Rejects with 'busy' like fetch. */
   switch_branch: { args: { path: string; target: string }; result: GitResult };

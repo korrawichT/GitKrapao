@@ -16,14 +16,23 @@ use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
 
 /// Error text of a fetch, history load or sync refused while a fetch runs.
 pub(crate) const BUSY: &str = "busy";
-const LIMIT: Duration = Duration::from_secs(90);
+pub(crate) const LIMIT: Duration = Duration::from_secs(90);
 /// fetch output kept per stream (git prints one line per updated ref).
 const MAX_OUTPUT: usize = 1 << 20;
 /// Everything here only turns behaviour off: --no-prune-tags beats
 /// fetch.pruneTags / remote.*.pruneTags, --no-auto-maintenance keeps gc (and
 /// its pre-auto-gc hook) from running, and submodules have their own config
 /// that is not checked.
-const FETCH_ARGS: [&str; 6] = ["fetch", "--all", "--prune", "--no-prune-tags", "--no-auto-maintenance", "--no-recurse-submodules"];
+const FETCH_FLAGS: [&str; 4] = ["--prune", "--no-prune-tags", "--no-auto-maintenance", "--no-recurse-submodules"];
+
+/// `git fetch` of every remote (the Fetch button), or of one (a pull, as `git pull` does).
+fn fetch_args(remote: Option<&str>) -> Vec<&str> {
+    match remote {
+        None => [&["fetch", "--all"][..], &FETCH_FLAGS].concat(),
+        // "--": a remote can be named like an option ("-x").
+        Some(r) => [&["fetch"][..], &FETCH_FLAGS, &["--", r]].concat(),
+    }
+}
 
 /// Config keys that make fetch or a checkout (switch, fast-forward, stash)
 /// run a program or connect somewhere else, plus fetch/mirror, which could
@@ -38,15 +47,17 @@ const TRUST_HOOKS: [&str; 6] = ["reference-transaction", "post-checkout", "post-
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-/// Outcome of an operation (fetch, switch, create, rename, delete, undo), shown in the Output drawer.
+/// Outcome of an operation (fetch, pull, switch, create, rename, delete, undo), shown in the Output drawer.
 pub(crate) struct GitResult {
     pub ok: bool,
     pub timed_out: bool,
-    /// The user answered Cancel in the native dialog; nothing changed.
+    /// The user answered Cancel in a native dialog; nothing changed (a pull
+    /// keeps what it fetched before the question).
     pub cancelled: bool,
     #[cfg_attr(test, ts(type = "number"))]
     pub duration_ms: u64,
-    /// None when git did not run or was killed.
+    /// None when git did not run or was killed, or when the operation stopped
+    /// after a step that ran (a pull that cannot fast-forward).
     pub exit_code: Option<i32>,
     pub command: String,
     pub stdout: String,
@@ -75,14 +86,6 @@ impl GitResult {
             deleted: None,
         }
     }
-
-    fn refused(summary: impl Into<String>, cancelled: bool) -> Self {
-        Self::not_run(command_text(), summary, cancelled)
-    }
-}
-
-fn command_text() -> String {
-    format!("git {}", FETCH_ARGS.join(" "))
 }
 
 /* ---------- lock ---------- */
@@ -154,7 +157,7 @@ pub(crate) fn close_warning(reg: &OpRegistry) -> Option<String> {
     Some(format!(
         "{}
 
-Closing now stops them. A branch switch that is stopped can leave the working tree half updated; check git status in that repository afterwards.",
+Closing now stops them. A branch switch or pull that is stopped can leave the working tree half updated; check git status in that repository afterwards.",
         lines.join("
 ")
     ))
@@ -583,46 +586,59 @@ pub(crate) struct FetchCtx<'a> {
     pub pid: Option<&'a Mutex<Option<u32>>>,
 }
 
-/// Runs the checks, asks when needed, then fetches. The caller holds the
-/// repo's RepoLock. `top` is the resolved toplevel.
+/// Runs the checks, asks when needed, then fetches every remote. The caller
+/// holds the repo's RepoLock. `top` is the resolved toplevel.
 pub(crate) fn fetch_in(top: &str, common_dir: &Path, cx: &FetchCtx) -> GitResult {
+    fetch_remote(top, common_dir, "Fetch", None, cx)
+}
+
+/// fetch_in for every remote, or for `remote` only (a pull). `op` names the
+/// operation in the trust question, which lists every remote either way:
+/// approving a repo never fetched in lets the Fetch button contact them all.
+pub(crate) fn fetch_remote(top: &str, common_dir: &Path, op: &str, remote: Option<&str>, cx: &FetchCtx) -> GitResult {
     let repo = Path::new(top);
+    let args = fetch_args(remote);
+    let command = format!("git {}", args.join(" "));
+    let refused = |summary: String, cancelled: bool| GitResult::not_run(command.clone(), summary, cancelled);
     let remotes = match remote_urls(repo, cx.env) {
         Ok(r) => r,
-        Err(e) => return GitResult::refused(e, false),
+        Err(e) => return refused(e, false),
     };
     if remotes.is_empty() {
-        return GitResult::refused("This repository has no remotes configured.", false);
+        return refused("This repository has no remotes configured.".into(), false);
+    }
+    if let Some(r) = remote.filter(|r| !remotes.iter().any(|(n, _)| n == r)) {
+        return refused(format!("Remote \"{}\" is not configured in this repository.", sanitize(r, 60)), false);
     }
     let entries = match read_trust_config(repo, cx.env) {
         Ok(e) => e,
-        Err(e) => return GitResult::refused(format!("Could not check this repository's config, so it was not fetched: {e}"), false),
+        Err(e) => return refused(format!("Could not check this repository's config, so it was not fetched: {e}"), false),
     };
     if let Some(why) = refspec_problem(&entries, common_dir) {
-        return GitResult::refused(why, false);
+        return refused(why, false);
     }
 
     let risk = assess(repo, &entries, cx.env);
-    if let Err((summary, cancelled)) = trust_gate(top, "Fetch", &risk, Some(&remotes), cx.store, cx.store_lock, cx.ask) {
-        return GitResult::refused(summary, cancelled);
+    if let Err((summary, cancelled)) = trust_gate(top, op, &risk, Some(&remotes), cx.store, cx.store_lock, cx.ask) {
+        return refused(summary, cancelled);
     }
 
-    let run = run_limited(git_env(repo, &FETCH_ARGS, cx.env), cx.limit, MAX_OUTPUT, cx.pid);
+    let run = run_limited(git_env(repo, &args, cx.env), cx.limit, MAX_OUTPUT, cx.pid);
     let r = match run {
         Ok(r) => r,
-        Err(e) => return GitResult::refused(spawn_error(e), false),
+        Err(e) => return refused(spawn_error(e), false),
     };
     let ok = !r.timed_out && r.status.is_some_and(|s| s.success());
     let exit_code = r.status.and_then(|s| s.code());
     let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
-    let ssh = remotes.iter().any(|(_, u)| is_ssh_url(u));
+    let ssh = remotes.iter().any(|(n, u)| remote.is_none_or(|r| r == n) && is_ssh_url(u));
     GitResult {
         ok,
         timed_out: r.timed_out,
         cancelled: false,
         duration_ms: r.elapsed.as_millis() as u64,
         exit_code,
-        command: command_text(),
+        command,
         stdout: String::from_utf8_lossy(&r.stdout).into_owned(),
         summary: fetch_summary(ok, r.timed_out, exit_code, &stderr, ssh),
         stderr,

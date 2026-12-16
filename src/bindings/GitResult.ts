@@ -2,15 +2,17 @@
 import type { DeletedRef } from "./DeletedRef";
 
 /**
- * Outcome of an operation (fetch, switch, create, rename, delete, undo), shown in the Output drawer.
+ * Outcome of an operation (fetch, pull, switch, create, rename, delete, undo), shown in the Output drawer.
  */
 export type GitResult = { ok: boolean, timedOut: boolean, 
 /**
- * The user answered Cancel in the native dialog; nothing changed.
+ * The user answered Cancel in a native dialog; nothing changed (a pull
+ * keeps what it fetched before the question).
  */
 cancelled: boolean, durationMs: number, 
 /**
- * None when git did not run or was killed.
+ * None when git did not run or was killed, or when the operation stopped
+ * after a step that ran (a pull that cannot fast-forward).
  */
 exitCode: number | null, command: string, stdout: string, stderr: string, 
 /**

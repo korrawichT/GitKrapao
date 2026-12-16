@@ -1405,7 +1405,7 @@ async function loadTracking(){
     const list = await invoke('branch_tracking', { path });
     if (seq !== trackSeq || !current || current.path !== path) return;
     S.track = new Map(list.map(t => [t.name, t]));
-    renderSide(); renderHeadTrack();
+    renderSide(); renderHeadTrack(); updatePullBtn();
   } catch (e) { /* the counts are extras; the panel works without them */ }
 }
 
@@ -2654,8 +2654,8 @@ async function poll(){
 const BUSY = 'busy';           // backend error while an operation runs in the repo
 const BUSY_MSG = 'Another Git operation is already running in this repository.';
 // branch / tag: create one; delBranch / delTag: delete one; restore: Undo a delete.
-type OpKind = 'fetch' | 'switch' | 'branch' | 'tag' | 'rename' | 'delBranch' | 'delTag' | 'restore';
-const OP_BUSY: Record<OpKind, string> = { fetch: 'Fetching all remotes…', switch: 'Switching branch…', branch: 'Creating branch…', tag: 'Creating tag…',
+type OpKind = 'fetch' | 'pull' | 'switch' | 'branch' | 'tag' | 'rename' | 'delBranch' | 'delTag' | 'restore';
+const OP_BUSY: Record<OpKind, string> = { fetch: 'Fetching all remotes…', pull: 'Pulling…', switch: 'Switching branch…', branch: 'Creating branch…', tag: 'Creating tag…',
   rename: 'Renaming branch…', delBranch: 'Deleting branch…', delTag: 'Deleting tag…', restore: 'Restoring…' };
 interface RepoOp { kind: OpKind; pending: { info: RepoInfo; keep: boolean; manual: boolean } | null }   // pending: the load asked for meanwhile
 const ops = new Map<string, RepoOp>();       // by RepoInfo.lockKey
@@ -2686,6 +2686,7 @@ function updateFetchBtn(){
   // The operation first: a repo waiting for it shows no remotes yet.
   b.title = op ? OP_BUSY[op.kind] : !current ? NO_REPO : none ? 'No remotes'
     : cap || 'Fetch all remotes (Ctrl/⌘ Shift F)';
+  updatePullBtn();
   updateBranchBtn();
   const off = opOff();
   $('#refreshBtn').setAttribute('aria-disabled', String(!!off));
@@ -2789,6 +2790,32 @@ async function runOp(kind: OpKind, call: (path: string) => Promise<GitResult>,
 }
 function runFetch(){
   if (S.remotes && S.remotes.size) runOp('fetch', path => invoke('fetch', { path }));
+}
+
+/* Pull: the backend fetches the upstream's remote, then fast-forwards the
+   checked-out branch (a branch with commits of its own is left as it is).
+   Off without a branch, and without an upstream once branch_tracking says
+   so; until it answers the backend decides. Button and Ctrl/⌘ Shift L. */
+const headBranch = () => S.refs && S.refs.headRef ? S.refs.headRef.replace(/^refs\/heads\//, '') : '';
+function pullOff(){
+  const op = current ? ops.get(current.lockKey) : undefined, name = headBranch();
+  return op ? OP_BUSY[op.kind] : !current ? NO_REPO : capOff()
+    || (!name ? 'No branch checked out' : !S.refs?.headSha ? `${name} has no commits yet`
+    : S.track && !S.track.has(name) ? `${name} has no upstream branch` : '');
+}
+function updatePullBtn(){
+  if (!NATIVE) return;
+  const b = $('#pullBtn'), op = current ? ops.get(current.lockKey) : undefined, off = pullOff();
+  const here = !!op && op.kind === 'pull', name = headBranch(), t = S.track ? S.track.get(name) : undefined;
+  b.setAttribute('aria-disabled', String(!!off));
+  b.setAttribute('aria-busy', String(here));
+  b.classList.toggle('running', here);
+  b.setAttribute('aria-label', here ? 'Pulling' : 'Pull');
+  const from = t ? `${t.upstream.replace(/^refs\/(remotes|heads)\//, '')} ` : '';
+  b.title = off || `Pull ${from}into ${name}, fast-forward only (Ctrl/⌘ Shift L)`;
+}
+function runPull(){
+  if (NATIVE && !pullOff()) runOp('pull', path => invoke('pull', { path }));
 }
 /* ref: refs/heads/x, or refs/remotes/<remote>/x (the backend makes a local
    branch that tracks it, or uses the local branch of that name). */
@@ -3047,6 +3074,7 @@ document.addEventListener('keydown', e => {
     // Stop the webview from reloading the page (which would drop all state).
     if ((mod && e.key.toLowerCase() === 'r') || e.key === 'F5') { e.preventDefault(); refresh(); return; }
     if (mod && e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); runFetch(); return; }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); runPull(); return; }
     if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); pickRepo(); return; }
     // Tabs. preventDefault keeps the WebView from acting on them itself.
     if (mod && e.key.toLowerCase() === 't') { e.preventDefault(); newTab(); return; }
@@ -3141,6 +3169,8 @@ if (__TEST__) window.__gitkrapao = { get S() { return S; }, get PALETTE() { retu
 if (NATIVE) {
   $('#refreshBtn').hidden = false;
   $('#fetchBtn').hidden = false;
+  $('#pullBtn').hidden = false;
+  $('#pullBtn').addEventListener('click', runPull);
   $('#branchBtn').hidden = false;
   $('#branchBtn').addEventListener('click', () => { const c = branchTarget(); if (c) openCreate('branch', c); });
   $('#branchBtn').addEventListener('pointerenter', updateBranchBtn);
