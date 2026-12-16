@@ -286,7 +286,9 @@ pub(crate) fn switch_in(top: &str, target: &str, cx: &SwitchCtx) -> GitResult {
             Relation::Same if current => summary = format!("{name} is already at {short}."),
             Relation::Same => {}
             Relation::Behind => {
-                let r = match steps.run_or_stash(repo, &["merge", "--ff-only", target], &format!("Fast-forwarding {name} to {short}"), cx, &mut stashed) {
+                // --no-autostash: merge.autoStash would stash the changes itself and put them
+                // back with conflict markers (exit 0) instead of letting git refuse and us ask.
+                let r = match steps.run_or_stash(repo, &["merge", "--ff-only", "--no-autostash", target], &format!("Fast-forwarding {name} to {short}"), cx, &mut stashed) {
                     Ok(r) => r,
                     Err(stop) => return stopped(steps, stop),
                 };
@@ -473,7 +475,7 @@ mod tests {
 
         let r = f.switch("refs/remotes/origin/main", true, &asked);
         assert!(r.ok && r.summary == "Fast-forwarded main to origin/main.", "{}", r.summary);
-        assert_eq!(r.command, "git merge --ff-only refs/remotes/origin/main", "no switch to the branch already checked out");
+        assert_eq!(r.command, "git merge --ff-only --no-autostash refs/remotes/origin/main", "no switch to the branch already checked out");
         assert_eq!(f.git(&f.local(), &["rev-parse", "HEAD"]), remote);
         let r = f.switch("refs/remotes/origin/main", true, &asked);
         assert!(r.ok && r.summary == "main is already at origin/main.", "{}", r.summary);
@@ -499,6 +501,33 @@ mod tests {
         assert!(r.summary.contains("stash@{0}"), "{}", r.summary);
         assert_eq!(f.git(&f.local(), &["show", "stash@{0}:a.txt"]), "my edit");
         assert_eq!(f.git(&f.local(), &["rev-parse", "HEAD"]), f.git(&f.local(), &["rev-parse", "refs/remotes/origin/main"]));
+    }
+
+    // merge.autoStash (usually in the user's global config) would make the
+    // fast-forward stash the edit itself, move, and put it back with
+    // conflict markers, exit 0: a success that skipped the question. The
+    // step turns it off, so git refuses and the user is asked as above.
+    #[test]
+    fn merge_autostash_does_not_skip_the_question() {
+        let f = Fixture::new("autostash");
+        let asked = RefCell::new(vec![]);
+        let w = f.dir.join("work");
+        let l = f.local();
+        f.git(&w, &["switch", "-q", "main"]);
+        f.write(&w, "a.txt", "main 2\n");
+        f.git(&w, &["commit", "-q", "-am", "main two"]);
+        f.git(&w, &["push", "-q", "origin", "main"]);
+        f.git(&l, &["fetch", "-q"]);
+        f.git(&l, &["config", "merge.autoStash", "true"]);
+        let before = f.git(&l, &["rev-parse", "HEAD"]);
+        f.write(&l, "a.txt", "my edit\n");
+
+        let r = f.switch("refs/remotes/origin/main", false, &asked);
+        assert!(!r.ok && r.cancelled, "{}: {}", r.summary, r.stderr);
+        assert_eq!(asked.borrow().len(), 1, "git refused, so the user was asked");
+        assert_eq!(f.git(&l, &["rev-parse", "HEAD"]), before, "Cancel leaves main where it was");
+        assert_eq!(f.read("a.txt"), "my edit\n", "no conflict markers");
+        assert_eq!(f.git(&l, &["stash", "list"]), "", "no autostash entry");
     }
 
     // Like fetch's --no-auto-maintenance: no step starts gc/maintenance (a
@@ -533,7 +562,7 @@ mod tests {
         assert!(r.ok && r.summary == "Fast-forwarded main to origin/main.", "{}: {}", r.summary, r.stderr);
         assert!(!Path::new(&marker).exists(), "no auto maintenance after the fast-forward");
         assert!(f.trusted.borrow().iter().any(|t| t.contains("hook pre-auto-gc")), "the hook is part of the trust question");
-        assert_eq!(r.command, "git merge --ff-only refs/remotes/origin/main", "the drawer shows the step without the overrides");
+        assert_eq!(r.command, "git merge --ff-only --no-autostash refs/remotes/origin/main", "the drawer shows the step without the overrides");
     }
 
     // submodule.recurse in the repo's config is overridden: a submodule's
