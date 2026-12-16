@@ -190,15 +190,15 @@ function parseLog(text: string){
   return { commits: out, bad };
 }
 
-function groupRefs(dec: string, remotes: Set<string>): RefGroup[]{
-  const map = new Map<string, RefGroup>(), tags: RefGroup[] = []; let detached = false;
-  dec.split(',').map(s => s.trim()).filter(Boolean).forEach(r => {
-    if (r === 'HEAD') { detached = true; return; }
-    let head = false;
-    if (r.startsWith('HEAD -> ')) { head = true; r = r.slice(8); }
-    if (r.startsWith('tag: ')) { tags.push({ kind:'tag', name: r.slice(5), local:false, remotes:[], head:false }); return; }
-    const s = r.indexOf('/'); let remote: string | null = null, name = r;
-    if (s > 0 && remotes.has(r.slice(0, s))) { remote = r.slice(0, s); name = r.slice(s+1); if (name === 'HEAD') return; }
+/* One ref on a commit: a branch on a remote (remote set), a local branch, or a tag. */
+interface RefItem { name: string; remote: string | null; tag: boolean; head: boolean }
+/* A commit's labels: a local branch and its copies on remotes (same name)
+   share one label; the checked-out branch first, then local ones, then by
+   name; tags last. */
+function groupItems(items: RefItem[], detached: boolean): RefGroup[]{
+  const map = new Map<string, RefGroup>(), tags: RefGroup[] = [];
+  items.forEach(({ name, remote, tag, head }) => {
+    if (tag) { tags.push({ kind:'tag', name, local:false, remotes:[], head:false }); return; }
     const g: RefGroup = map.get(name) || { kind:'branch', name, local:false, remotes:[], head:false };
     if (remote) g.remotes.push(remote); else g.local = true;
     if (head) g.head = true;
@@ -207,6 +207,55 @@ function groupRefs(dec: string, remotes: Set<string>): RefGroup[]{
   const list = [...map.values()].sort((a,b) => (+b.head - +a.head) || (+b.local - +a.local) || a.name.localeCompare(b.name));
   if (detached && !list.some(g => g.head)) list.unshift({ kind:'branch', name:'HEAD (detached)', local:true, remotes:[], head:true });
   return list.concat(tags);
+}
+
+/* Labels from git's %D text (pasted logs, browser mode). git prints a local
+   branch and a remote one alike, so "x/y" counts as remote branch y when x
+   is a known remote name. */
+function groupRefs(dec: string, remotes: Set<string>): RefGroup[]{
+  const items: RefItem[] = []; let detached = false;
+  dec.split(',').map(s => s.trim()).filter(Boolean).forEach(r => {
+    if (r === 'HEAD') { detached = true; return; }
+    let head = false;
+    if (r.startsWith('HEAD -> ')) { head = true; r = r.slice(8); }
+    if (r.startsWith('tag: ')) { items.push({ name: r.slice(5), remote: null, tag: true, head: false }); return; }
+    const s = r.indexOf('/');
+    if (s > 0 && remotes.has(r.slice(0, s))) { if (r.slice(s+1) !== 'HEAD') items.push({ name: r.slice(s+1), remote: r.slice(0, s), tag: false, head }); }
+    else items.push({ name: r, remote: null, tag: false, head });
+  });
+  return groupItems(items, detached);
+}
+
+/* The remotes of `git remote`, longest first (names can contain "/"). */
+const remoteOrder = (remotes: Iterable<string>) => [...remotes].sort((a, b) => b.length - a.length);
+/* A ref name after refs/remotes/ → [remote, branch]: the longest remote of
+   `git remote` it starts with, else its first part (a remote that is not
+   configured, such as refs fetched there by hand). The panel and the graph
+   labels split the same way. The branch is '' for a ref right under refs/remotes/. */
+function splitRemote(rest: string, order: string[]): [string, string]{
+  const r = order.find(n => rest.startsWith(n + '/')) || rest.split('/')[0]!;
+  return [r, rest.slice(r.length + 1)];
+}
+
+/* Labels from decFromRefs's full ref names (desktop). The kind comes from
+   the ref's prefix, never from a guess: a ref under refs/remotes/ is a remote
+   label even when its remote is not in `git remote`, and a local branch named
+   origin/x stays local. */
+function groupFull(dec: string, remotes: Set<string>): RefGroup[]{
+  if (!dec) return [];
+  const items: RefItem[] = []; let detached = false, order: string[] | null = null;
+  dec.split('\n').forEach(r => {
+    if (r === 'HEAD') { detached = true; return; }
+    let head = false;
+    if (r.startsWith('HEAD -> ')) { head = true; r = r.slice(8); }
+    if (r.startsWith('refs/heads/')) items.push({ name: r.slice(11), remote: null, tag: false, head });
+    else if (r.startsWith('refs/tags/')) items.push({ name: r.slice(10), remote: null, tag: true, head: false });
+    else if (r.startsWith('refs/remotes/')) {
+      const [remote, name] = splitRemote(r.slice(13), order ??= remoteOrder(remotes));
+      if (name && name !== 'HEAD') items.push({ name, remote, tag: false, head: false });
+    }
+  });
+  return groupItems(items, detached);
 }
 
 function topoOrder<T extends RawCommit>(list: T[]): T[]{
@@ -267,19 +316,21 @@ function layoutRows(st: Layout, commits: Commit[], start: number, idx: Map<strin
 }
 
 /* ---------- refs & incremental sync (desktop) ----------
-   Labels come from the backend's ref snapshot, formatted the way git's %D
-   would show them so groupRefs reads both this and pasted logs. */
+   Labels come from the backend's ref snapshot: per commit, the full names of
+   the refs on it ("HEAD -> refs/heads/x" for the checked-out branch, "HEAD"
+   for a detached HEAD), one per line (git forbids control characters in ref
+   names; "," is allowed). groupFull reads them; applySync compares them to
+   find the rows whose labels changed. */
 function decFromRefs(r: Refs){
   const m = new Map<string, string[]>(), add = (sha: string, s: string) => { const a = m.get(sha); if (a) a.push(s); else m.set(sha, [s]); };
   const onBranch = r.headRef && r.headRef.startsWith('refs/heads/') && r.refs.some(([, n]) => n === r.headRef);
   if (r.headSha && !onBranch) add(r.headSha, 'HEAD');
   r.refs.forEach(([sha, name]) => {
-    if (name.startsWith('refs/heads/')) add(sha, (name === r.headRef ? 'HEAD -> ' : '') + name.slice(11));
-    else if (name.startsWith('refs/remotes/')) add(sha, name.slice(13));
-    else if (name.startsWith('refs/tags/')) add(sha, 'tag: ' + name.slice(10));
+    if (name.startsWith('refs/heads/')) add(sha, (name === r.headRef ? 'HEAD -> ' : '') + name);
+    else if (name.startsWith('refs/remotes/') || name.startsWith('refs/tags/')) add(sha, name);
   });
   const out = new Map<string, string>();
-  m.forEach((a, sha) => out.set(sha, a.join(', ')));
+  m.forEach((a, sha) => out.set(sha, a.join('\n')));
   return out;
 }
 function tipsOf(r: Refs){
@@ -499,7 +550,7 @@ function anchoredTop(anchor: { hash: string; off: number } | null, fallback: num
 function prepCommit(c: Commit){
   // c.dec stays as git printed it: browser mode rebuilds refs from it when
   // branches are hidden or shown. S.remotes is set by setData before any commit.
-  c.groups = groupRefs(S.refDec ? S.refDec.get(c.hash) || '' : c.dec, S.remotes!);
+  c.groups = S.refDec ? groupFull(S.refDec.get(c.hash) || '', S.remotes!) : groupRefs(c.dec, S.remotes!);
   c.ini = initials(c.author);
   c.hay = `${c.subject} ${c.author} ${c.email} ${c.hash} ${c.groups.map(g => g.name).join(' ')}`.toLowerCase();
 }
@@ -1353,14 +1404,11 @@ function branchList(): BranchList{
   const local: Branch[] = [], remote = new Map<string, Branch[]>(); let detached: string | null = null;
   const addRemote = (r: string, b: Branch) => { if (!remote.has(r)) remote.set(r, []); remote.get(r)!.push(b); };
   if (S.refs) {
-    const refs = S.refs;
-    // Remote names can contain "/", so match the longest known one first.
-    const names = [...S.remotes!].sort((a, b) => b.length - a.length);
+    const refs = S.refs, order = remoteOrder(S.remotes!);
     refs.refs.forEach(([sha, ref]) => {
       if (ref.startsWith('refs/heads/')) local.push({ name: ref.slice(11), ref, sha, head: sameRef(ref, refs.headRef) });
       else if (ref.startsWith('refs/remotes/')) {
-        const rest = ref.slice(13), r = names.find(n => rest.startsWith(n + '/')) || rest.split('/')[0]!;
-        const name = rest.slice(r.length + 1);
+        const [r, name] = splitRemote(ref.slice(13), order);
         if (name && name !== 'HEAD') addRemote(r, { name, ref, sha });
       }
     });
@@ -2709,8 +2757,8 @@ function renderHeadTrack(){
   box.title = `${t.ahead} ahead, ${t.behind} behind ${t.upstream.replace(/^refs\/(remotes|heads)\//, '')}`;
 }
 
-/* After a sync: a remote added or removed changes how labels are grouped
-   (groupRefs), so reload when the list differs. */
+/* After a sync: a remote added or removed changes how labels split a remote
+   name that contains "/" (splitRemote), so reload when the list differs. */
 let remoteSeq = 0;
 async function loadRemotes(){
   if (!NATIVE || !current) return;

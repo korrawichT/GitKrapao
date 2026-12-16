@@ -39,6 +39,7 @@ A Git GUI built with Tauri (Rust + TypeScript), using pnpm.
 - Records are split on byte 0x1e before UTF-8 decoding (so Thai characters are never cut in half).
 - The fingerprint reads files in `.git` (HEAD, config, packed-refs, refs/, reftable/, logs/refs/stash) instead of spawning git, because each git spawn costs about 200 ms on Windows.
 - In desktop mode branch/tag labels come from `list_refs` (for-each-ref + the HEAD file), not from the log's `%D`. Loading and syncing must always use the same source.
+- Desktop labels keep each ref's full name: `decFromRefs` gives every commit its full ref names, one per line (git forbids control characters in ref names, but "," is allowed), and `groupFull` takes each label's kind from the prefix, never from `git remote`. A ref under refs/remotes/ of a remote that is not configured (e.g. fetched there by hand with an explicit refspec) is a remote label with the cloud, as the panel lists it, and a local branch named origin/x stays local. `splitRemote` (the longest configured remote, else the first part) is shared by `groupFull` and `branchList`. Browser mode keeps `groupRefs` over `%D`, which can only guess. Test: `tests/ui/labels.suite.mjs` (also after a sync).
 
 ## Auto-refresh (syncRepo)
 - Poll sees a new fingerprint → `sync_history` asks only for new commits (`git log --stdin`, with the old `^tip`s fed through stdin because repos with many tags exceed the Windows command-line limit) → `planSync` → `applySync`.
