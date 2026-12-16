@@ -85,23 +85,23 @@ run(async () => {
 
   // ---- menus ----
   ctx(leaf('refs/heads/feat')); await wait(30);
-  ok(labels() === 'Switch to feat,Hide,Copy branch name,Rename branch,Delete branch', 'panel: local branch', labels());
+  ok(labels() === 'Switch to feat,Merge feat into main,Hide,Copy branch name,Rename branch,Delete branch', 'panel: local branch', labels());
   await esc();
   ctx(leaf('refs/heads/main')); await wait(30);
-  ok(labels() === 'Switch to main(off),Hide(off),Copy branch name,Rename branch,Delete branch(off)', 'panel: checked-out branch', labels());
+  ok(labels() === 'Switch to main(off),Merge main into main(off),Hide(off),Copy branch name,Rename branch,Delete branch(off)', 'panel: checked-out branch', labels());
   ok(reason('Delete branch') === 'The checked-out branch cannot be deleted', 'says why Delete is off', reason('Delete branch'));
   await esc();
   ctx(leaf('refs/remotes/origin/only')); await wait(30);
-  ok(labels() === 'Switch to origin/only,Hide,Copy branch name', 'panel: remote branch gets nothing new', labels());
+  ok(labels() === 'Switch to origin/only,Merge origin/only into main,Hide,Copy branch name', 'panel: remote branch: no rename or delete', labels());
   await esc();
   ctx(pill('feat')); await wait(30);
-  ok(labels() === 'Switch to feat,Hide,Copy branch name,Rename branch,Delete branch,Create branch,Create tag', 'graph: local branch label', labels());
+  ok(labels() === 'Switch to feat,Merge feat into main,Hide,Copy branch name,Rename branch,Delete branch,Create branch,Create tag', 'graph: local branch label', labels());
   await esc();
   ctx(pill('main')); await wait(30);
   ok(labels().includes('Delete branch(off)') && reason('Delete branch') === 'The checked-out branch cannot be deleted', 'graph: checked-out label', labels());
   await esc();
   ctx(pill('only')); await wait(30);
-  ok(labels() === 'Switch to origin/only,Hide,Copy branch name,Create branch,Create tag', 'graph: remote-only label', labels());
+  ok(labels() === 'Switch to origin/only,Merge origin/only into main,Hide,Copy branch name,Create branch,Create tag', 'graph: remote-only label', labels());
   await esc();
   ctx(pill('v1')); await wait(30);
   ok(labels() === 'Delete tag,Copy tag name,Create branch,Create tag', 'graph: tag label', labels());
