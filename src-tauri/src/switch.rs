@@ -125,8 +125,9 @@ fn blocked_files(stderr: &str) -> Option<Vec<String>> {
     Some(stderr.lines().filter_map(|x| x.strip_prefix('\t')).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
 }
 
-/// `action` names the step, e.g. "Switching to feat".
-fn stash_text(action: &str, files: &[String]) -> String {
+/// `action` names the step, e.g. "Switching to feat"; `go` what follows the
+/// stash ("switch", "pull"), as on the dialog's OK button.
+fn stash_text(action: &str, files: &[String], go: &str) -> String {
     let mut t = format!("{} would overwrite uncommitted changes in:\n", sanitize(action, 300));
     for f in files.iter().take(MAX_FILES) {
         t += &format!("  {}\n", sanitize(f, 200));
@@ -134,15 +135,26 @@ fn stash_text(action: &str, files: &[String]) -> String {
     if files.len() > MAX_FILES {
         t += &format!("  and {} more\n", files.len() - MAX_FILES);
     }
-    t += "\nStash all uncommitted changes (untracked files included) and switch? You can bring them back later from STASHES.";
+    t += &format!("\nStash all uncommitted changes (untracked files included) and {go}? You can bring them back later from STASHES.");
     t
 }
 
-fn timeout_text() -> String {
+/// `doing`: "Switching", "Pulling".
+pub(crate) fn timeout_text(doing: &str) -> String {
     format!(
-        "Switching took longer than {} minutes and was stopped. The work tree may be partly updated; check it with git status.",
+        "{doing} took longer than {} minutes and was stopped. The work tree may be partly updated; check it with git status.",
         LIMIT.as_secs() / 60
     )
+}
+
+/// Where the changes went when a step had to stash them ("" when it did
+/// not); `safe` after a failed step, whose changes the stash still holds.
+pub(crate) fn stash_note(stashed: &Option<String>, safe: bool) -> String {
+    match stashed {
+        Some(m) if safe => format!(" Your uncommitted changes are safe in stash@{{0}} (\"{m}\")."),
+        Some(m) => format!(" Your uncommitted changes are in stash@{{0}} (\"{m}\")."),
+        None => String::new(),
+    }
 }
 
 pub(crate) fn rev(repo: &Path, r: &str, env: &[(&str, &str)]) -> Option<String> {
@@ -150,7 +162,7 @@ pub(crate) fn rev(repo: &Path, r: &str, env: &[(&str, &str)]) -> Option<String> 
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-fn is_ancestor(repo: &Path, a: &str, b: &str, env: &[(&str, &str)]) -> bool {
+pub(crate) fn is_ancestor(repo: &Path, a: &str, b: &str, env: &[(&str, &str)]) -> bool {
     git_env(repo, &["merge-base", "--is-ancestor", a, b], env).output().is_ok_and(|o| o.status.success())
 }
 
@@ -160,8 +172,8 @@ enum Relation { Same, Behind, Ahead, Diverged }
 
 const STASH_PREFIX: &str = "GitKrapao: before ";
 
-/// Why a step stopped the whole switch.
-enum Stop {
+/// Why a step stopped the whole switch (or pull).
+pub(crate) enum Stop {
     /// Spawning git failed; nothing ran.
     Spawn(String),
     /// The user chose Cancel.
@@ -172,15 +184,15 @@ enum Stop {
 
 impl Steps {
     /// Runs one step. If git refuses because uncommitted changes would be
-    /// overwritten, asks (once per switch) whether to stash them, stashes
-    /// with untracked files, and runs the step again.
-    fn run_or_stash(&mut self, repo: &Path, args: &[&str], action: &str, cx: &SwitchCtx, stashed: &mut Option<String>) -> Result<Limited, Stop> {
+    /// overwritten, asks (once per switch or pull) whether to stash them and
+    /// `go` on, stashes with untracked files, and runs the step again.
+    pub(crate) fn run_or_stash(&mut self, repo: &Path, args: &[&str], action: &str, go: &str, cx: &SwitchCtx, stashed: &mut Option<String>) -> Result<Limited, Stop> {
         let r = self.run(repo, args, cx).map_err(Stop::Spawn)?;
         if succeeded(&r) || r.timed_out || stashed.is_some() {
             return Ok(r);
         }
         let Some(files) = blocked_files(&String::from_utf8_lossy(&r.stderr)) else { return Ok(r) };
-        if !(cx.ask)(&stash_text(action, &files)) {
+        if !(cx.ask)(&stash_text(action, &files, go)) {
             return Err(Stop::Cancelled);
         }
         // "Switching to Feature/X" -> "...before switching to Feature/X": only the verb is lowered.
@@ -244,14 +256,9 @@ pub(crate) fn switch_in(top: &str, target: &str, cx: &SwitchCtx) -> GitResult {
 
     let mut steps = Steps::default();
     let mut stashed: Option<String> = None;
-    let stash_note = |stashed: &Option<String>, safe: bool| match stashed {
-        Some(m) if safe => format!(" Your uncommitted changes are safe in stash@{{0}} (\"{m}\")."),
-        Some(m) => format!(" Your uncommitted changes are in stash@{{0}} (\"{m}\")."),
-        None => String::new(),
-    };
     // A step that did not succeed ends the switch with git's reason.
     let failed = |steps: Steps, r: &Limited, what: &str, stashed: &Option<String>| {
-        let why = if r.timed_out { timeout_text() } else { git_error(&String::from_utf8_lossy(&r.stderr), r.status.and_then(|s| s.code()), what) };
+        let why = if r.timed_out { timeout_text("Switching") } else { git_error(&String::from_utf8_lossy(&r.stderr), r.status.and_then(|s| s.code()), what) };
         steps.result(Some(r), format!("{why}{}", stash_note(stashed, true)), false)
     };
     let stopped = |steps: Steps, stop: Stop| match stop {
@@ -265,7 +272,7 @@ pub(crate) fn switch_in(top: &str, target: &str, cx: &SwitchCtx) -> GitResult {
     if !current {
         // --no-guess: never create a branch from a remote one unless asked to here.
         let args: Vec<&str> = if create { vec!["switch", "-c", name, "--track", target] } else { vec!["switch", "--no-guess", name] };
-        let r = match steps.run_or_stash(repo, &args, &format!("Switching to {name}"), cx, &mut stashed) {
+        let r = match steps.run_or_stash(repo, &args, &format!("Switching to {name}"), "switch", cx, &mut stashed) {
             Ok(r) => r,
             Err(stop) => return stopped(steps, stop),
         };
@@ -286,13 +293,15 @@ pub(crate) fn switch_in(top: &str, target: &str, cx: &SwitchCtx) -> GitResult {
             Relation::Same if current => summary = format!("{name} is already at {short}."),
             Relation::Same => {}
             Relation::Behind => {
-                let r = match steps.run_or_stash(repo, &["merge", "--ff-only", target], &format!("Fast-forwarding {name} to {short}"), cx, &mut stashed) {
+                // --no-autostash: merge.autoStash would stash the changes itself and put them
+                // back with conflict markers (exit 0) instead of letting git refuse and us ask.
+                let r = match steps.run_or_stash(repo, &["merge", "--ff-only", "--no-autostash", target], &format!("Fast-forwarding {name} to {short}"), "switch", cx, &mut stashed) {
                     Ok(r) => r,
                     Err(stop) => return stopped(steps, stop),
                 };
                 if !succeeded(&r) {
                     let lead = if current { String::new() } else { format!("Switched to {name}, but ") };
-                    let why = if r.timed_out { timeout_text() } else { git_error(&String::from_utf8_lossy(&r.stderr), r.status.and_then(|s| s.code()), "git merge") };
+                    let why = if r.timed_out { timeout_text("Switching") } else { git_error(&String::from_utf8_lossy(&r.stderr), r.status.and_then(|s| s.code()), "git merge") };
                     let note = stash_note(&stashed, true);
                     return steps.result(Some(&r), format!("{lead}could not fast-forward it to {short}: {why}{note}"), false);
                 }
@@ -473,7 +482,7 @@ mod tests {
 
         let r = f.switch("refs/remotes/origin/main", true, &asked);
         assert!(r.ok && r.summary == "Fast-forwarded main to origin/main.", "{}", r.summary);
-        assert_eq!(r.command, "git merge --ff-only refs/remotes/origin/main", "no switch to the branch already checked out");
+        assert_eq!(r.command, "git merge --ff-only --no-autostash refs/remotes/origin/main", "no switch to the branch already checked out");
         assert_eq!(f.git(&f.local(), &["rev-parse", "HEAD"]), remote);
         let r = f.switch("refs/remotes/origin/main", true, &asked);
         assert!(r.ok && r.summary == "main is already at origin/main.", "{}", r.summary);
@@ -499,6 +508,33 @@ mod tests {
         assert!(r.summary.contains("stash@{0}"), "{}", r.summary);
         assert_eq!(f.git(&f.local(), &["show", "stash@{0}:a.txt"]), "my edit");
         assert_eq!(f.git(&f.local(), &["rev-parse", "HEAD"]), f.git(&f.local(), &["rev-parse", "refs/remotes/origin/main"]));
+    }
+
+    // merge.autoStash (usually in the user's global config) would make the
+    // fast-forward stash the edit itself, move, and put it back with
+    // conflict markers, exit 0: a success that skipped the question. The
+    // step turns it off, so git refuses and the user is asked as above.
+    #[test]
+    fn merge_autostash_does_not_skip_the_question() {
+        let f = Fixture::new("autostash");
+        let asked = RefCell::new(vec![]);
+        let w = f.dir.join("work");
+        let l = f.local();
+        f.git(&w, &["switch", "-q", "main"]);
+        f.write(&w, "a.txt", "main 2\n");
+        f.git(&w, &["commit", "-q", "-am", "main two"]);
+        f.git(&w, &["push", "-q", "origin", "main"]);
+        f.git(&l, &["fetch", "-q"]);
+        f.git(&l, &["config", "merge.autoStash", "true"]);
+        let before = f.git(&l, &["rev-parse", "HEAD"]);
+        f.write(&l, "a.txt", "my edit\n");
+
+        let r = f.switch("refs/remotes/origin/main", false, &asked);
+        assert!(!r.ok && r.cancelled, "{}: {}", r.summary, r.stderr);
+        assert_eq!(asked.borrow().len(), 1, "git refused, so the user was asked");
+        assert_eq!(f.git(&l, &["rev-parse", "HEAD"]), before, "Cancel leaves main where it was");
+        assert_eq!(f.read("a.txt"), "my edit\n", "no conflict markers");
+        assert_eq!(f.git(&l, &["stash", "list"]), "", "no autostash entry");
     }
 
     // Like fetch's --no-auto-maintenance: no step starts gc/maintenance (a
@@ -533,7 +569,7 @@ mod tests {
         assert!(r.ok && r.summary == "Fast-forwarded main to origin/main.", "{}: {}", r.summary, r.stderr);
         assert!(!Path::new(&marker).exists(), "no auto maintenance after the fast-forward");
         assert!(f.trusted.borrow().iter().any(|t| t.contains("hook pre-auto-gc")), "the hook is part of the trust question");
-        assert_eq!(r.command, "git merge --ff-only refs/remotes/origin/main", "the drawer shows the step without the overrides");
+        assert_eq!(r.command, "git merge --ff-only --no-autostash refs/remotes/origin/main", "the drawer shows the step without the overrides");
     }
 
     // submodule.recurse in the repo's config is overridden: a submodule's
@@ -701,7 +737,7 @@ mod tests {
         assert_eq!(blocked_files(err), Some(vec!["a.txt".to_string(), "b c.txt".to_string()]));
         assert_eq!(blocked_files("fatal: invalid reference: x"), None);
         let many: Vec<String> = (0..25).map(|i| format!("f{i}")).collect();
-        let t = stash_text("feat\u{202e}", &many);
+        let t = stash_text("feat\u{202e}", &many, "switch");
         assert!(t.contains("feat\\u{202e}") && t.contains("f19\n") && !t.contains("f20\n") && t.contains("and 5 more"));
     }
 }

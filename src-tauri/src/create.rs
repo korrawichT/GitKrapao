@@ -157,16 +157,30 @@ pub(crate) struct OpCtx<'a> {
     pub undo: &'a UndoStore,
     /// GitDirs::lock_key of the repo: an Undo token only works there.
     pub key: &'a str,
+    /// GitDirs::git_dir: this worktree's own (MERGE_HEAD and MERGE_MSG live there).
+    pub git_dir: &'a Path,
 }
 
 /// Runs `f` under the repo's lock, with the native dialogs (their titles
 /// name the repo, as the tab asking may not be the active one). Shared by
-/// create, rename, delete and undo; `op` is e.g. "Create branch", and its
-/// first word labels the trust dialog's OK button.
+/// create, rename, delete, undo and the merge commands; `op` is e.g. "Create
+/// branch", and its first word labels the trust dialog's OK button.
 pub(crate) async fn run_op(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     op: &'static str,
+    path: String,
+    f: impl FnOnce(&str, &OpCtx) -> GitResult + Send + 'static,
+) -> Result<GitResult, String> {
+    run_op_as(app, state, op, "Stash and switch", path, f).await
+}
+
+/// run_op with the OK label of the stash question (`stash`, e.g. "Stash and merge").
+pub(crate) async fn run_op_as(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    op: &'static str,
+    stash: &'static str,
     path: String,
     f: impl FnOnce(&str, &OpCtx) -> GitResult + Send + 'static,
 ) -> Result<GitResult, String> {
@@ -181,7 +195,7 @@ pub(crate) async fn run_op(
         let title = |tail: &str| format!("{op} — {}: {tail}", info.name);
         let (ask_title, trust_title) = (title("uncommitted changes"), title("trust this repository?"));
         let verb = op.split(' ').next().unwrap_or(op);
-        let ask = |text: &str| ask_native(&app, &ask_title, "Stash and switch", "Cancel", text);
+        let ask = |text: &str| ask_native(&app, &ask_title, stash, "Cancel", text);
         let trust = |text: &str| ask_native(&app, &trust_title, verb, "Cancel", text);
         let confirm = |tail: &str, ok: &str, cancel: &str, text: &str| ask_native(&app, &title(tail), ok, cancel, text);
         f(&info.path, &OpCtx {
@@ -189,6 +203,7 @@ pub(crate) async fn run_op(
             confirm: &confirm,
             undo: &state.undo,
             key: &dirs.lock_key,
+            git_dir: &dirs.git_dir,
         })
     })
     .await

@@ -5,4 +5,10 @@ export type StreamInfo = { gen: number, remotes: Array<string>,
 /**
  * Taken before the log and the ref listing start.
  */
-fingerprint: string, refs: Refs, };
+fingerprint: string, refs: Refs, 
+/**
+ * The user has allowed fetching in this repo (fetched in it once, or
+ * picked it in the folder dialog), so the UI may fetch once, quietly,
+ * when the repo opens (`fetch` with `quiet`).
+ */
+fetchOnOpen: boolean, };

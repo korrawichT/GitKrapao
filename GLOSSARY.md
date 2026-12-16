@@ -1,6 +1,6 @@
 # GitKrapao
 
-A desktop Git client built around a clear commit graph. It changes a repository only when asked: fetch, switch, create, rename and delete.
+A desktop Git client built around a clear commit graph. It changes a repository only when asked (fetch, pull, push, merge, switch, create, rename and delete), apart from one fetch when a repository opens.
 
 ## Language
 

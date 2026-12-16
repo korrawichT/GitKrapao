@@ -90,7 +90,7 @@ impl UndoStore {
 /// The object `ns` + `name` points to, for exactly that name (byte for
 /// byte). Never show-ref / rev-parse a name the page sent: Windows opens a
 /// loose ref file whatever the letter case.
-fn exact(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
+pub(crate) fn exact(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
     let out = git_env(repo, &["for-each-ref", "--format=%(objectname) %(refname)", ns], env).output().map_err(spawn_error)?;
     if !out.status.success() {
         return Err(git_error(&String::from_utf8_lossy(&out.stderr), out.status.code(), "git for-each-ref"));
@@ -106,7 +106,7 @@ fn exact(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Opti
 /// such a pair as one file: `git branch -D feat` next to a loose "FEAT"
 /// deletes FEAT's commit as well, and `-m` renames the wrong tip. Tags too:
 /// deleting a packed "v1" removes a loose "V1", which Undo would not restore.
-fn case_sibling(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
+pub(crate) fn case_sibling(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
     let out = git_env(repo, &["for-each-ref", "--format=%(refname)", ns], env).output().map_err(spawn_error)?;
     if !out.status.success() {
         return Err(git_error(&String::from_utf8_lossy(&out.stderr), out.status.code(), "git for-each-ref"));
@@ -166,7 +166,7 @@ fn sibling_text(noun: &str, name: &str, other: &str, nothing: &str) -> String {
 /// `url` without the credentials in its authority, for the origin question:
 /// "user:password@" in any scheme://, and a lone "user@" in http(s), where
 /// it is often a token. scp-style "git@host:path" and paths stay as they are.
-fn no_userinfo(url: &str) -> String {
+pub(crate) fn no_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
@@ -189,7 +189,7 @@ fn no_userinfo(url: &str) -> String {
 /// "host:path"). Anything else (a path, a share, file://, a "helper::" URL)
 /// is pushed to by running git in that repository, so its own hooks run
 /// (pre-receive, update, post-receive), which the trust check never saw.
-fn network_url(url: &str) -> bool {
+pub(crate) fn network_url(url: &str) -> bool {
     if url.contains("::") {
         return false;
     }
@@ -642,12 +642,6 @@ mod tests {
             let c = self.commit(name);
             self.git(&["switch", "-q", "main"]);
             c
-        }
-        fn hook(&self, name: &str, body: &str) {
-            std::fs::write(self.repo().join(".git").join("hooks").join(name), body).unwrap();
-        }
-        fn marker(&self, name: &str) -> String {
-            self.dir.join(name).to_string_lossy().replace('\\', "/")
         }
     }
 

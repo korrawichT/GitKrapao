@@ -1,4 +1,4 @@
-//! Test helpers shared by create and refedit: a temp repo that never sees
+//! Test helpers shared by the operations' tests: a temp repo that never sees
 //! the user's own git config, with every native question recorded.
 
 use crate::create::OpCtx;
@@ -104,8 +104,20 @@ impl Fixture {
         self.git(&["push", "-q", "-u", "origin", "main"]);
         bare
     }
+    /// Writes hook `name` of the repo.
+    pub(crate) fn hook(&self, name: &str, body: &str) {
+        std::fs::write(self.repo().join(".git").join("hooks").join(name), body).unwrap();
+    }
+    /// A path in the temp folder, with forward slashes, for a hook to touch.
+    pub(crate) fn marker(&self, name: &str) -> String {
+        self.dir.join(name).to_string_lossy().replace('\\', "/")
+    }
     /// The context run_op would give an operation, answered by this fixture.
     pub(crate) fn op<R>(&self, undo: &UndoStore, key: &str, f: impl FnOnce(&OpCtx) -> R) -> R {
+        self.op_at(&self.repo().join(".git"), undo, key, f)
+    }
+    /// `op` for another work tree's git dir (a linked worktree).
+    pub(crate) fn op_at<R>(&self, git_dir: &Path, undo: &UndoStore, key: &str, f: impl FnOnce(&OpCtx) -> R) -> R {
         let ask = |t: &str| { self.asked.borrow_mut().push(t.to_string()); self.stash.get() };
         let trust = |t: &str| { self.trusted.borrow_mut().push(t.to_string()); self.trust.get() };
         let confirm = |tail: &str, ok: &str, cancel: &str, text: &str| {
@@ -124,6 +136,7 @@ impl Fixture {
             confirm: &confirm,
             undo,
             key,
+            git_dir,
         })
     }
 }
