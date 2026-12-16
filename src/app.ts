@@ -5,7 +5,8 @@ import type { GitResult } from './bindings/GitResult';
 import type { DeletedRef } from './bindings/DeletedRef';
 import type { FileChange } from './bindings/FileChange';
 import type { FileDiff } from './bindings/FileDiff';
-import type { DiffKind } from './ipc';
+import type { InProgress } from './bindings/InProgress';
+import type { DiffKind, Resolve } from './ipc';
 import { invoke, NATIVE } from './ipc';
 import type { AppState, Card, Commit, Edge, Layout, RawCommit, RefGroup, Shown } from './types';
 import type { Refs } from './bindings/Refs';
@@ -899,7 +900,7 @@ const DIFF_MAX_LINES = 20000, DF_CACHE = 100, HL_MAX_CHARS = 2000000;
 type WipSide = 'staged' | 'unstaged' | 'untracked' | 'conflict';
 type DiffTarget =
   | { kind: 'commit'; sha: string; path: string; oldPath: string | null; status: string; side?: undefined }
-  | { kind: 'wip'; side: WipSide; path: string; oldPath: string | null; status: string; sha?: undefined };
+  | { kind: 'wip'; side: WipSide; path: string; oldPath: string | null; status: string; sha?: undefined; xy?: string };
 interface DiffLine {
   t: 'add' | 'del' | 'ctx'; o?: number; n?: number; s: string; noeol?: boolean;
   /** Changed part, in code points (markWords). */
@@ -962,14 +963,16 @@ async function loadDiff(quiet = false){
   if (!f || !current) return;
   if (!quiet) { diffBar(f, null); dfShown = ''; }
   const seq = ++dfSeq;
-  if (f.side === 'conflict') {
+  // A conflict: the two sides, with a note saying which is which (or only
+  // the note, when there is nothing to compare or no merge to name them).
+  const sides = f.kind === 'wip' && f.side === 'conflict' ? conflictSides(f.xy || '') : null;
+  if (sides && !sides.diff) {
     if (quiet) return;
     dfBusy = 0;
-    dfBody.innerHTML = '<p class="df-note">This file has a merge conflict. Resolve it in your editor; GitKrapao does not show conflict diffs.</p>';
+    dfBody.innerHTML = `<p class="df-note">${esc(sides.note)}</p>`;
     return;
   }
-  // A WIP file always has a side, and conflicts returned above.
-  const kind: DiffKind = f.kind === 'commit' ? 'commit' : f.side as Exclude<WipSide, 'conflict'>;
+  const kind: DiffKind = f.kind === 'commit' ? 'commit' : f.side;
   const repo = current.path;
   const get = async (context: number): Promise<DiffResult> => {
     const key = kind === 'commit' ? [repo, f.sha, f.oldPath || '', f.path, context].join('\n') : null;
@@ -1002,8 +1005,26 @@ async function loadDiff(quiet = false){
   if (quiet && shown === dfShown) { diffNav(); return; }
   const top = dfBody.scrollTop, left = dfBody.scrollLeft;
   renderDiff(f, r, whole);
+  if (sides) dfBody.insertAdjacentHTML('afterbegin', `<p class="df-note df-sides">${esc(sides.note)}</p>`);
   dfShown = shown;
   if (quiet) { dfBody.scrollTop = top; dfBody.scrollLeft = left; }
+}
+/* What a conflicted file's diff shows, from git's XY code (X our side, Y
+   theirs): both versions (− ours, + theirs), or the common base against the
+   side that kept a file the other deleted. Outside a merge "ours" and
+   "theirs" mean other things, so no names and no diff. */
+function conflictSides(xy: string): { diff: boolean; note: string }{
+  const st = wipState();
+  if (!st || st.kind !== 'merge') return { diff: false, note: 'This file has a conflict. Resolve it in your editor or a terminal.' };
+  const ours = headBranch() || 'HEAD', theirs = st.theirs || 'the merged branch';
+  switch (xy) {
+    case 'DD': return { diff: false, note: `Both ${ours} and ${theirs} deleted this file.` };
+    case 'AU': return { diff: false, note: `Only ${ours} added this file.` };
+    case 'UA': return { diff: false, note: `Only ${theirs} added this file.` };
+    case 'DU': return { diff: true, note: `${ours} deleted this file. Shown: what ${theirs} changed since the common base.` };
+    case 'UD': return { diff: true, note: `${theirs} deleted this file. Shown: what ${ours} changed since the common base.` };
+    default: return { diff: true, note: dfPrefs.split ? `Left: ${ours}'s version. Right: ${theirs}'s version.` : `Lines marked − are ${ours}'s version, + are ${theirs}'s.` };
+  }
 }
 // A WIP poll: the open work tree diff may have changed even when git status did not.
 function refreshWipDiff(){
@@ -1405,7 +1426,7 @@ async function loadTracking(){
     const list = await invoke('branch_tracking', { path });
     if (seq !== trackSeq || !current || current.path !== path) return;
     S.track = new Map(list.map(t => [t.name, t]));
-    renderSide(); renderHeadTrack();
+    renderSide(); renderHeadTrack(); updatePullBtn();
   } catch (e) { /* the counts are extras; the panel works without them */ }
 }
 
@@ -1581,17 +1602,22 @@ async function jumpTo(sha: string, { detail: show = true }: { detail?: boolean }
    A row above the newest commit while the work tree has uncommitted
    changes, joined to HEAD by a dashed line. Work
    tree edits do not touch .git, so the ref fingerprint cannot see them;
-   work_status is polled on its own, slower when status is slow. */
+   work_status is polled on its own, slower when status is slow. While a
+   merge is in progress the row stays (also with nothing changed: every
+   conflict resolved to our side) and its card is where the merge ends. */
 const WIP_EVERY = 4000;
-let wip: { path: string | null; files: WorkFile[]; total: number; sig: string } = { path: null, files: [], total: 0, sig: '' }, wipSeq = 0, wipNext = 0;
+let wip: { path: string | null; files: WorkFile[]; total: number; sig: string; state: InProgress | null } = { path: null, files: [], total: 0, sig: '', state: null }, wipSeq = 0, wipNext = 0;
 let wipBusy: string | null = null;   // repo whose work_status is on its way
 let wipSel = false;          // the WIP row is selected (sel is then -1)
+let wipPick = false;         // select the WIP row once the next status shows a merge (one stopped on conflicts)
 let rowOff = 0;              // px above row 0: ROW_H while the WIP row shows
 const wipRow = document.createElement('div');
 wipRow.className = 'row wip-row';
 wipRow.hidden = true;
 
-const wipOn = () => NATIVE && !!current && wip.path === current.path && wip.total > 0 && S.commits.length > 0;
+const wipOn = () => NATIVE && !!current && wip.path === current.path && (wip.total > 0 || !!wip.state) && S.commits.length > 0;
+/* The active repo's merge (or rebase…) in progress, as the last status saw it. */
+const wipState = () => NATIVE && current && wip.path === current.path ? wip.state : null;
 function wipHead(): number{
   const h = S.refs && S.refs.headSha && S.idx.get(S.refs.headSha);
   // headSha is null or a full SHA (never ''), so h is a row index here.
@@ -1626,21 +1652,33 @@ function wipKind(f: WorkFile){
   return 'mod';
 }
 function applyWip(path: string, r: WorkStatus){
-  const sig = r.total + '|' + r.files.map(f => `${f.staged}${f.unstaged}${f.conflict ? '!' : ''} ${f.oldPath || ''}>${f.path}`).join('|');
-  if (wip.path === path && wip.sig === sig) { refreshWipDiff(); return; }
-  wip = { path, files: r.files, total: r.total, sig };
+  // `?? null`: the fake work_status of older UI tests leaves the merge state out.
+  const st = r.inProgress ?? null;
+  const sig = (st ? `${st.kind}:${st.head || ''}:${st.theirs || ''}` : '') + '|' + r.total + '|'
+    + r.files.map(f => `${f.staged}${f.unstaged}${f.conflict ? '!' + f.unmerged : ''} ${f.oldPath || ''}>${f.path}`).join('|');
+  const pick = wipPick; wipPick = false;
+  if (wip.path === path && wip.sig === sig) { refreshWipDiff(); if (pick) pickWip(); return; }
+  wip = { path, files: r.files, total: r.total, sig, state: st };
   const n = { mod: 0, add: 0, del: 0, conflict: 0 };
   r.files.forEach(f => n[wipKind(f)]++);
   const chip = (k: keyof typeof n, icon: string, label: string) => n[k] ? `<span class="wip-n ${k}" title="${n[k]} ${label}">${icon}${n[k]}</span>` : '';
+  const label = !st ? '// WIP' : st.kind === 'merge' ? `// Merging ${st.theirs || 'a commit'}` : `// ${st.kind.charAt(0).toUpperCase() + st.kind.slice(1)} in progress`;
   wipRow.innerHTML = '<div class="col-ref"></div><div class="col-graph"></div>'
-    + `<div class="col-msg"><span class="wip-label">// WIP</span>${chip('mod', ICON.pencil, 'modified')}${chip('add', '+', 'added')}${chip('del', '−', 'deleted')}${chip('conflict', '!', 'conflicted')}</div><div class="col-date"></div>`;
-  wipRow.title = r.total === 1 ? '1 file changed, not committed' : r.total.toLocaleString('en') + ' files changed, not committed';
+    + `<div class="col-msg"><span class="wip-label">${esc(label)}</span>${chip('mod', ICON.pencil, 'modified')}${chip('add', '+', 'added')}${chip('del', '−', 'deleted')}${chip('conflict', '!', 'conflicted')}</div><div class="col-date"></div>`;
+  const changed = r.total === 1 ? '1 file changed, not committed' : r.total.toLocaleString('en') + ' files changed, not committed';
+  wipRow.title = st && st.kind === 'merge' ? `Merging ${st.theirs || 'a commit'} into ${headBranch() || 'HEAD'}; ${changed}` : changed;
   placeRows();
+  updatePullBtn();   // off while a merge (or rebase…) is in progress
   if (detailFor && detailFor.card === 'wip') {
     if (wipOn()) { wipCard(); if (diffOpen() && dfList[dfAt]?.kind === 'wip') { syncDiffList(); diffNav(); refreshWipDiff(); } }
     else { const h = wipHead(); select(h >= 0 ? h : 0); }   // everything was committed or reverted
   }
+  if (pick) pickWip();
   scheduleDraw();
+}
+/* A merge just stopped on conflicts: its card is where it goes on. */
+function pickWip(){
+  if (wipState() && wipOn() && !wipSel) selectWip({ open: true });
 }
 
 /* Positions everything below the WIP row and keeps the same commits on
@@ -1683,28 +1721,122 @@ function wipFile(f: WorkFile, side: 's' | 'u', i: number){
 }
 function wipCard(){
   detailFor = { card: 'wip', key: 'WIP' };
-  const files = wip.files, staged = files.filter(f => f.staged), unstaged = files.filter(f => f.unstaged || f.conflict);
-  const branch = S.refs && S.refs.headRef ? S.refs.headRef.replace(/^refs\/heads\//, '') : 'a detached HEAD';
-  const conflicts = files.filter(f => f.conflict).length;
-  // One list for diff navigation: unstaged first, then staged, as shown.
+  const files = wip.files, st = wip.state, merging = !!st && st.kind === 'merge';
+  // While merging, conflicts are a list of their own, with the choices.
+  const conflicted = files.filter(f => f.conflict);
+  const staged = files.filter(f => f.staged), unstaged = files.filter(f => f.unstaged || (f.conflict && !merging));
+  const branch = headBranch() || 'a detached HEAD';
+  // One list for diff navigation, in the order shown: conflicts (merging), unstaged, staged.
   panelFiles = [];
   const entry = (f: WorkFile, side: 's' | 'u') => {
     const kind: WipSide = f.conflict ? 'conflict' : side === 's' ? 'staged' : f.unstaged === '?' ? 'untracked' : 'unstaged';
     const status = f.conflict ? '!' : side === 's' ? f.staged : f.unstaged === '?' ? 'A' : f.unstaged;
-    panelFiles.push({ kind: 'wip', side: kind, path: f.path, oldPath: side === 's' ? f.oldPath : null, status });
+    panelFiles.push({ kind: 'wip', side: kind, path: f.path, oldPath: side === 's' ? f.oldPath : null, status, xy: f.unmerged });
     return panelFiles.length - 1;
   };
   const part = (title: string, list: WorkFile[], side: 's' | 'u') => `<div class="d-files"><div class="d-files-head"><span>${title} (${list.length.toLocaleString('en')})</span></div>`
     + (list.length ? `<ul class="d-file-list">${list.map(f => wipFile(f, side, entry(f, side))).join('')}</ul>` : '<p class="muted">None</p>') + '</div>';
+  // A WIP poll redraws the card: typing in the message box goes on where it was.
+  const ta = detail.querySelector<HTMLTextAreaElement>('#mMsg');
+  const typing = ta && document.activeElement === ta ? [ta.selectionStart, ta.selectionEnd, ta.scrollTop] as const : null;
+  const head = st ? mergeHead(st, branch, conflicted.length)
+    : '<h2 class="d-subject">Uncommitted changes</h2>'
+      + `<p class="muted">On ${esc(branch)} · ${wip.total.toLocaleString('en')} ${wip.total === 1 ? 'file' : 'files'} changed</p>`
+      + (conflicted.length ? `<div class="d-refs"><span class="d-badge warn">${conflicted.length} ${conflicted.length === 1 ? 'conflict' : 'conflicts'}</span></div>` : '');
   detail.innerHTML =
-    '<div class="d-top"><span class="k">Work in progress</span><button class="btn icon-btn sm d-close" aria-label="Close details">✕</button></div>'
-    + '<h2 class="d-subject">Uncommitted changes</h2>'
-    + `<p class="muted">On ${esc(branch)} · ${wip.total.toLocaleString('en')} ${wip.total === 1 ? 'file' : 'files'} changed</p>`
-    + (conflicts ? `<div class="d-refs"><span class="d-badge warn">${conflicts} ${conflicts === 1 ? 'conflict' : 'conflicts'}</span></div>` : '')
+    `<div class="d-top"><span class="k">${merging ? 'Merge in progress' : 'Work in progress'}</span><button class="btn icon-btn sm d-close" aria-label="Close details">✕</button></div>`
+    + head
+    + (merging ? conflictList(conflicted, entry) : '')
     + part('Unstaged files', unstaged, 'u') + part('Staged files', staged, 's')
     + (wip.total > files.length ? `<p class="muted note">and ${(wip.total - files.length).toLocaleString('en')} more files</p>` : '')
-    + '<p class="muted note">GitKrapao only shows these changes. Stage and commit them in your editor or terminal.</p>';
+    + (merging && st ? mergeBox(st)
+      : st ? `<p class="muted note">A ${esc(st.kind)} is in progress. Finish or abort it in your editor or a terminal; GitKrapao resolves the conflicts of a merge only.</p>`
+      : '<p class="muted note">GitKrapao only shows these changes. Stage and commit them in your editor or terminal.</p>');
+  const box = typing && detail.querySelector<HTMLTextAreaElement>('#mMsg');
+  if (typing && box) { box.focus({ preventScroll: true }); box.setSelectionRange(typing[0], typing[1]); box.scrollTop = typing[2]; }
+  updateMergeCard();
   markDiffRow();
+}
+
+/* ---------- merge in progress (WIP card) ----------
+   A merge that stopped on conflicts ends in the WIP card: per file keep our
+   side, theirs, or the copy fixed in an editor (the backend asks before work
+   would be lost), then commit the merge with its message, or abort it. The
+   message being written survives the WIP polls that redraw the card. */
+let mergeFiles: string[] = [];   // paths of the conflict rows (data-cf)
+let mergeDraft: { key: string; text: string } | null = null;   // for one merge: repo and MERGE_HEAD
+const mergeKey = () => { const st = wipState(); return st ? `${wip.path}|${st.head || ''}` : ''; };
+function mergeHead(st: InProgress, branch: string, left: number){
+  if (st.kind !== 'merge') return `<h2 class="d-subject">${esc(st.kind.charAt(0).toUpperCase() + st.kind.slice(1))} in progress</h2><p class="muted">On ${esc(branch)}</p>`;
+  return `<h2 class="d-subject">Merging ${esc(st.theirs || 'a commit')} into ${esc(branch)}</h2>`
+    + `<p class="muted">${left ? `${left} ${left === 1 ? 'file has a conflict' : 'files have conflicts'}: keep one side, or fix the file in your editor and mark it resolved.`
+      : 'Every conflict is resolved: commit the merge below.'}</p>`;
+}
+function conflictList(list: WorkFile[], entry: (f: WorkFile, side: 's' | 'u') => number){
+  const ours = headBranch() || 'HEAD', theirs = wipState()?.theirs || 'the merged branch';
+  mergeFiles = list.map(f => f.path);
+  // Our side (X of git's XY code) or theirs (Y) deleted the file.
+  const gone = (xy: string, side: 0 | 1) => xy.charAt(side) === 'D' || xy === (side ? 'AU' : 'UA');
+  const btn = (i: number, how: Resolve, label: string, tip: string) =>
+    `<button class="btn sm" data-resolve="${how}" data-cf="${i}" data-tip="${esc(tip)}" title="${esc(tip)}">${esc(label)}</button>`;
+  const rows = list.map((f, i) => {
+    const slash = f.path.lastIndexOf('/');
+    return `<li class="d-file m-conf" data-df="${entry(f, 'u')}" title="${esc(f.path)}"><span class="st st-D">!</span>`
+      + `<span class="fp"><span class="dir">${esc(f.path.slice(0, slash + 1))}</span>${esc(f.path.slice(slash + 1))}</span>`
+      + '<span class="m-acts">'
+      + btn(i, 'ours', `Use ${ours}`, gone(f.unmerged, 0) ? `${ours} deleted this file: delete it` : `Keep ${ours}'s version of this file`)
+      + btn(i, 'theirs', `Use ${theirs}`, gone(f.unmerged, 1) ? `${theirs} deleted this file: delete it` : `Take ${theirs}'s version of this file`)
+      + btn(i, 'resolved', 'Resolved', 'Fixed in your editor: mark it resolved as it is now')
+      + '</span></li>';
+  }).join('');
+  return `<div class="d-files"><div class="d-files-head"><span>Conflicts (${list.length.toLocaleString('en')})</span></div>`
+    + (list.length ? `<ul class="d-file-list">${rows}</ul>` : '<p class="muted">None</p>') + '</div>';
+}
+function mergeBox(st: InProgress){
+  const text = mergeDraft && mergeDraft.key === mergeKey() ? mergeDraft.text : st.message;
+  return '<div class="m-box"><label class="m-label" for="mMsg">Merge commit message</label>'
+    + `<textarea id="mMsg" class="m-msg" rows="4" spellcheck="false">${esc(text)}</textarea>`
+    + '<div class="m-btns"><button class="btn primary sm" id="mCommit" aria-disabled="true">Commit merge</button><button class="btn sm" id="mAbort">Abort merge</button></div>'
+    + '<p class="muted note">Nothing is pushed. Abort brings the branch and its files back to how they were before the merge.</p></div>';
+}
+/* Off while an operation runs here or at the cap; Commit also until every
+   conflict is resolved and the message has text. */
+function updateMergeCard(){
+  if (!detailFor || detailFor.card !== 'wip') return;
+  const busy = opNow() || capOff();
+  detail.querySelectorAll<HTMLElement>('[data-resolve]').forEach(b => { b.setAttribute('aria-disabled', String(!!busy)); b.title = busy || b.dataset.tip || ''; });
+  const commit = detail.querySelector<HTMLElement>('#mCommit'), abort = detail.querySelector<HTMLElement>('#mAbort'), msg = detail.querySelector<HTMLTextAreaElement>('#mMsg');
+  if (!commit || !abort || !msg) return;
+  const left = wip.files.filter(f => f.conflict).length;
+  const off = busy || (left ? `Resolve ${left === 1 ? 'the conflict' : `the ${left} conflicts`} first` : !msg.value.trim() ? 'Write a commit message' : '');
+  commit.setAttribute('aria-disabled', String(!!off));
+  commit.title = off || 'Commit the merge with this message';
+  abort.setAttribute('aria-disabled', String(!!busy));
+  abort.title = busy || 'Abort the merge';
+}
+/* The fingerprint sees neither MERGE_HEAD nor the index, so after each of
+   these the WIP row is asked for at once (the sync may find nothing new).
+   `done` runs only when the repo is still the active one. */
+function mergeOp(kind: OpKind, call: (path: string) => Promise<GitResult>, done?: (r: GitResult) => void){
+  runOp(kind, call, { done: (r, info) => { if (current?.lockKey === info.lockKey) done?.(r); return false; } })
+    .then(r => { if (r) loadWip({ force: true }); });
+}
+function runMerge(ref: string){
+  // Stopped on conflicts (or failed): the next status shows the card if a merge is on.
+  mergeOp('merge', path => invoke('merge_branch', { path, target: ref }), r => { if (!r.ok && !r.cancelled) wipPick = true; });
+}
+function runResolve(file: string, how: Resolve){
+  mergeOp('resolve', path => invoke('resolve_conflict', { path, file, how }));
+}
+function runCommitMerge(){
+  const msg = detail.querySelector<HTMLTextAreaElement>('#mMsg'), btn = detail.querySelector('#mCommit');
+  if (!msg || !btn || btn.getAttribute('aria-disabled') === 'true') return;
+  const message = msg.value;
+  mergeOp('commitMerge', path => invoke('commit_merge', { path, message }), r => { if (r.ok) mergeDraft = null; });
+}
+function runAbortMerge(){
+  const btn = detail.querySelector('#mAbort');
+  if (btn && btn.getAttribute('aria-disabled') !== 'true') mergeOp('abortMerge', path => invoke('abort_merge', { path }));
 }
 
 /* ---------- stashes and pull requests (desktop) ----------
@@ -1847,7 +1979,8 @@ function stashCard(st: StashItem){
    stash@{n} shifts, a PR's votes change), or go back to the selected commit
    when what it showed is gone (stash dropped, PR completed). */
 function refreshCard(){
-  const d = detailFor; if (!d || !d.card) return;
+  // The WIP card follows work_status (applyWip), not these lists.
+  const d = detailFor; if (!d || !d.card || d.card === 'wip') return;
   const now = d.card === 'stash' ? stashes.find(x => x.key === d.key) : prs.items.find(x => x.key === d.key);
   const cur = S.commits[sel];
   if (!now) { if (cur) renderDetail(cur); else { detailFor = null; detail.innerHTML = ''; } }
@@ -2084,6 +2217,15 @@ function closeCtx(refocus: boolean){
 }
 const SOLO_OFF = 'Exit solo to hide branches', HEAD_OFF = 'The checked-out branch is always shown';
 const switchOff = (head: boolean) => head ? 'Already checked out' : opNow() || capOff();
+/* "Merge <branch> into <checked-out branch>", second in a branch's menus.
+   head: the item is the checked-out branch itself. */
+function mergeEntries(ref: string, head: boolean): CtxEntry[] {
+  if (!NATIVE) return [];
+  const into = headBranch(), st = wipState();
+  const off = head ? 'Already checked out' : opNow() || capOff()
+    || (!into ? 'No branch checked out' : st ? `Finish the ${st.kind} in progress first` : '');
+  return [{ label: `Merge ${refLabel(ref)} into ${into || 'the current branch'}`, off, run: () => runMerge(ref) }];
+}
 
 sideList.addEventListener('contextmenu', e => {
   const el = (e.target as Element).closest<HTMLElement>('[role="treeitem"]');
@@ -2093,7 +2235,8 @@ sideList.addEventListener('contextmenu', e => {
   const ref = el.dataset.ref, solo = soloList().length > 0;
   const show = !solo && el.classList.contains('is-hidden');
   const entries: CtxEntry[] = [{ label: show ? 'Show' : 'Hide', off: opOff() || (solo ? SOLO_OFF : leaf && !el.dataset.canHide ? HEAD_OFF : ''), run: () => toggleHidden(ref) }];
-  if (leaf && NATIVE) entries.unshift({ label: `Switch to ${refLabel(ref)}`, off: switchOff(el.classList.contains('is-head')), run: () => runSwitch(ref) });
+  if (leaf && NATIVE) entries.unshift({ label: `Switch to ${refLabel(ref)}`, off: switchOff(el.classList.contains('is-head')), run: () => runSwitch(ref) },
+    ...mergeEntries(ref, el.classList.contains('is-head')));
   if (leaf) entries.push({ label: 'Copy branch name', run: () => copyText(refLabel(ref)) });
   if (leaf && ref.startsWith('refs/heads/')) entries.push(...branchEntries(ref.slice('refs/heads/'.length)));
   openCtx(e, entries, el);
@@ -2152,7 +2295,8 @@ body.addEventListener('contextmenu', e => {
     { label: 'Hide', off: opOff() || (solo ? SOLO_OFF : g.head ? HEAD_OFF : ''), run: () => { if (opOff()) return; saveHidden(refs.reduce(toggleIn, hiddenList())); reloadForWalk(); } },
     { label: 'Copy branch name', run: () => copyText(g.local ? g.name : `${g.remotes[0]}/${g.name}`) },
   ];
-  if (NATIVE) entries.unshift({ label: `Switch to ${g.local ? g.name : `${g.remotes[0]}/${g.name}`}`, off: switchOff(g.head), run: () => runSwitch(groupRef(g)) });
+  if (NATIVE) entries.unshift({ label: `Switch to ${g.local ? g.name : `${g.remotes[0]}/${g.name}`}`, off: switchOff(g.head), run: () => runSwitch(groupRef(g)) },
+    ...mergeEntries(groupRef(g), g.head));
   if (g.local) entries.push(...branchEntries(g.name));
   if (c) entries.push(...createEntries(c));
   openCtx(e, entries, null);
@@ -2653,10 +2797,13 @@ async function poll(){
    there is off (opOff); other tabs stay free. */
 const BUSY = 'busy';           // backend error while an operation runs in the repo
 const BUSY_MSG = 'Another Git operation is already running in this repository.';
-// branch / tag: create one; delBranch / delTag: delete one; restore: Undo a delete.
-type OpKind = 'fetch' | 'switch' | 'branch' | 'tag' | 'rename' | 'delBranch' | 'delTag' | 'restore';
-const OP_BUSY: Record<OpKind, string> = { fetch: 'Fetching all remotes…', switch: 'Switching branch…', branch: 'Creating branch…', tag: 'Creating tag…',
-  rename: 'Renaming branch…', delBranch: 'Deleting branch…', delTag: 'Deleting tag…', restore: 'Restoring…' };
+// branch / tag: create one; delBranch / delTag: delete one; restore: Undo a delete;
+// merge, resolve, commitMerge, abortMerge: start a merge and finish it (see mergeBox).
+type OpKind = 'fetch' | 'pull' | 'switch' | 'branch' | 'tag' | 'rename' | 'delBranch' | 'delTag' | 'restore'
+  | 'merge' | 'resolve' | 'commitMerge' | 'abortMerge';
+const OP_BUSY: Record<OpKind, string> = { fetch: 'Fetching all remotes…', pull: 'Pulling…', switch: 'Switching branch…', branch: 'Creating branch…', tag: 'Creating tag…',
+  rename: 'Renaming branch…', delBranch: 'Deleting branch…', delTag: 'Deleting tag…', restore: 'Restoring…',
+  merge: 'Merging…', resolve: 'Resolving conflict…', commitMerge: 'Committing merge…', abortMerge: 'Aborting merge…' };
 interface RepoOp { kind: OpKind; pending: { info: RepoInfo; keep: boolean; manual: boolean } | null }   // pending: the load asked for meanwhile
 const ops = new Map<string, RepoOp>();       // by RepoInfo.lockKey
 const opErr = new Map<string, string>();     // by lockKey: banner text of the last failed operation, cleared by the next success
@@ -2686,7 +2833,9 @@ function updateFetchBtn(){
   // The operation first: a repo waiting for it shows no remotes yet.
   b.title = op ? OP_BUSY[op.kind] : !current ? NO_REPO : none ? 'No remotes'
     : cap || 'Fetch all remotes (Ctrl/⌘ Shift F)';
+  updatePullBtn();
   updateBranchBtn();
+  updateMergeCard();
   const off = opOff();
   $('#refreshBtn').setAttribute('aria-disabled', String(!!off));
   $('#refreshBtn').title = off || 'Refresh (Ctrl/⌘ R)';
@@ -2789,6 +2938,32 @@ async function runOp(kind: OpKind, call: (path: string) => Promise<GitResult>,
 }
 function runFetch(){
   if (S.remotes && S.remotes.size) runOp('fetch', path => invoke('fetch', { path }));
+}
+
+/* Pull: the backend fetches the upstream's remote, then fast-forwards the
+   checked-out branch (a branch with commits of its own is left as it is).
+   Off without a branch, and without an upstream once branch_tracking says
+   so; until it answers the backend decides. Button and Ctrl/⌘ Shift L. */
+const headBranch = () => S.refs && S.refs.headRef ? S.refs.headRef.replace(/^refs\/heads\//, '') : '';
+function pullOff(){
+  const op = current ? ops.get(current.lockKey) : undefined, name = headBranch(), st = wipState();
+  return op ? OP_BUSY[op.kind] : !current ? NO_REPO : capOff()
+    || (!name ? 'No branch checked out' : st ? `Finish the ${st.kind} in progress first` : !S.refs?.headSha ? `${name} has no commits yet`
+    : S.track && !S.track.has(name) ? `${name} has no upstream branch` : '');
+}
+function updatePullBtn(){
+  if (!NATIVE) return;
+  const b = $('#pullBtn'), op = current ? ops.get(current.lockKey) : undefined, off = pullOff();
+  const here = !!op && op.kind === 'pull', name = headBranch(), t = S.track ? S.track.get(name) : undefined;
+  b.setAttribute('aria-disabled', String(!!off));
+  b.setAttribute('aria-busy', String(here));
+  b.classList.toggle('running', here);
+  b.setAttribute('aria-label', here ? 'Pulling' : 'Pull');
+  const from = t ? `${t.upstream.replace(/^refs\/(remotes|heads)\//, '')} ` : '';
+  b.title = off || `Pull ${from}into ${name}, fast-forward only (Ctrl/⌘ Shift L)`;
+}
+function runPull(){
+  if (NATIVE && !pullOff()) runOp('pull', path => invoke('pull', { path }));
 }
 /* ref: refs/heads/x, or refs/remotes/<remote>/x (the backend makes a local
    branch that tracks it, or uses the local branch of that name). */
@@ -3023,12 +3198,28 @@ body.addEventListener('click', e => {
 });
 detail.addEventListener('click', e => {
   const t = e.target as Element;
+  // The merge card's choices sit inside a file row (data-df): before it.
+  const rs = t.closest<HTMLElement>('[data-resolve]');
+  if (rs) {
+    const file = mergeFiles[+rs.dataset.cf!];
+    // data-resolve is rendered from the Resolve union (conflictList).
+    if (file !== undefined && rs.getAttribute('aria-disabled') !== 'true') runResolve(file, rs.dataset.resolve as Resolve);
+    return;
+  }
+  if (t.closest('#mCommit')) { runCommitMerge(); return; }
+  if (t.closest('#mAbort')) { runAbortMerge(); return; }
   const df = t.closest<HTMLElement>('[data-df]'); if (df) { openDiff(+df.dataset.df!); return; }
   // data-jump is only rendered for loaded commits (hashLink).
   const j = t.closest<HTMLElement>('[data-jump]'); if (j) { closeDiff(); select(S.idx.get(j.dataset.jump!)!, { scroll: true, open: detail.classList.contains('open') }); return; }
   const cp = t.closest<HTMLElement>('[data-copy]'); if (cp) { copyText(cp.dataset.copy!, cp); return; }
   const ou = t.closest<HTMLElement>('[data-open-url]'); if (ou) { invoke('open_url', { url: ou.dataset.openUrl! }).catch(err => showError(String(err))); return; }
   if (t.closest('.d-close')) detail.classList.remove('open');
+});
+detail.addEventListener('input', e => {
+  const t = e.target as HTMLElement;
+  if (!(t instanceof HTMLTextAreaElement) || t.id !== 'mMsg') return;
+  mergeDraft = { key: mergeKey(), text: t.value };
+  updateMergeCard();
 });
 $('#q').addEventListener('input', runSearch);
 $('#q').addEventListener('keydown', e => {
@@ -3047,6 +3238,7 @@ document.addEventListener('keydown', e => {
     // Stop the webview from reloading the page (which would drop all state).
     if ((mod && e.key.toLowerCase() === 'r') || e.key === 'F5') { e.preventDefault(); refresh(); return; }
     if (mod && e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); runFetch(); return; }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); runPull(); return; }
     if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); pickRepo(); return; }
     // Tabs. preventDefault keeps the WebView from acting on them itself.
     if (mod && e.key.toLowerCase() === 't') { e.preventDefault(); newTab(); return; }
@@ -3141,6 +3333,8 @@ if (__TEST__) window.__gitkrapao = { get S() { return S; }, get PALETTE() { retu
 if (NATIVE) {
   $('#refreshBtn').hidden = false;
   $('#fetchBtn').hidden = false;
+  $('#pullBtn').hidden = false;
+  $('#pullBtn').addEventListener('click', runPull);
   $('#branchBtn').hidden = false;
   $('#branchBtn').addEventListener('click', () => { const c = branchTarget(); if (c) openCreate('branch', c); });
   $('#branchBtn').addEventListener('pointerenter', updateBranchBtn);

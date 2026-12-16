@@ -90,7 +90,7 @@ impl UndoStore {
 /// The object `ns` + `name` points to, for exactly that name (byte for
 /// byte). Never show-ref / rev-parse a name the page sent: Windows opens a
 /// loose ref file whatever the letter case.
-fn exact(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
+pub(crate) fn exact(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
     let out = git_env(repo, &["for-each-ref", "--format=%(objectname) %(refname)", ns], env).output().map_err(spawn_error)?;
     if !out.status.success() {
         return Err(git_error(&String::from_utf8_lossy(&out.stderr), out.status.code(), "git for-each-ref"));
@@ -106,7 +106,7 @@ fn exact(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Opti
 /// such a pair as one file: `git branch -D feat` next to a loose "FEAT"
 /// deletes FEAT's commit as well, and `-m` renames the wrong tip. Tags too:
 /// deleting a packed "v1" removes a loose "V1", which Undo would not restore.
-fn case_sibling(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
+pub(crate) fn case_sibling(repo: &Path, ns: &str, name: &str, env: &[(&str, &str)]) -> Result<Option<String>, String> {
     let out = git_env(repo, &["for-each-ref", "--format=%(refname)", ns], env).output().map_err(spawn_error)?;
     if !out.status.success() {
         return Err(git_error(&String::from_utf8_lossy(&out.stderr), out.status.code(), "git for-each-ref"));

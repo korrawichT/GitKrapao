@@ -12,7 +12,9 @@ import type { SyncInfo } from './bindings/SyncInfo';
 import type { Track } from './bindings/Track';
 import type { WorkStatus } from './bindings/WorkStatus';
 
-export type DiffKind = 'commit' | 'staged' | 'unstaged' | 'untracked';
+export type DiffKind = 'commit' | 'staged' | 'unstaged' | 'untracked' | 'conflict';
+/** A conflicted file: keep our side, their side, or the copy fixed in an editor. */
+export type Resolve = 'ours' | 'theirs' | 'resolved';
 export interface Commands {
   pick_repo: { args: Record<string, never>; result: RepoInfo | null };
   open_repo: { args: { path: string }; result: RepoInfo };
@@ -32,6 +34,8 @@ export interface Commands {
   repo_fingerprint: { args: { path: string }; result: string | null };
   /** Rejects with 'busy' when an operation already runs in the repo. */
   fetch: { args: { path: string }; result: GitResult };
+  /** Fetches the upstream's remote, then fast-forwards the checked-out branch. Rejects with 'busy' like fetch. */
+  pull: { args: { path: string }; result: GitResult };
   list_remotes: { args: { path: string }; result: string[] };
   /** target: refs/heads/x or refs/remotes/<remote>/x. Rejects with 'busy' like fetch. */
   switch_branch: { args: { path: string; target: string }; result: GitResult };
@@ -47,6 +51,14 @@ export interface Commands {
   delete_tag: { args: { path: string; name: string }; result: GitResult };
   /** token: from GitResult.deleted, valid in that repo (lock key) only, once. */
   restore_ref: { args: { path: string; token: number }; result: GitResult };
+  /** target: refs/heads/x or refs/remotes/<remote>/x, merged into the checked-out branch. The backend asks first. Rejects with 'busy' like fetch. */
+  merge_branch: { args: { path: string; target: string }; result: GitResult };
+  /** file: a conflicted path as work_status lists it. Rejects with 'busy' like fetch. */
+  resolve_conflict: { args: { path: string; file: string; how: Resolve }; result: GitResult };
+  /** Commits the merge in progress once no file is in conflict. Rejects with 'busy' like fetch. */
+  commit_merge: { args: { path: string; message: string }; result: GitResult };
+  /** The backend asks first. Rejects with 'busy' like fetch. */
+  abort_merge: { args: { path: string }; result: GitResult };
 }
 
 const core = window.__TAURI__?.core;

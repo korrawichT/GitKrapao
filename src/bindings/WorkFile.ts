@@ -16,4 +16,9 @@ unstaged: string,
 /**
  * Unmerged path (merge conflict).
  */
-conflict: boolean, };
+conflict: boolean, 
+/**
+ * git's code for a conflict (UU, AA, DU, UD, AU, UA, DD): D on the left
+ * means our side deleted the file, on the right theirs did. Empty otherwise.
+ */
+unmerged: string, };

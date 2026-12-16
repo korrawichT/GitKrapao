@@ -106,6 +106,10 @@ impl Fixture {
     }
     /// The context run_op would give an operation, answered by this fixture.
     pub(crate) fn op<R>(&self, undo: &UndoStore, key: &str, f: impl FnOnce(&OpCtx) -> R) -> R {
+        self.op_at(&self.repo().join(".git"), undo, key, f)
+    }
+    /// `op` for another work tree's git dir (a linked worktree).
+    pub(crate) fn op_at<R>(&self, git_dir: &Path, undo: &UndoStore, key: &str, f: impl FnOnce(&OpCtx) -> R) -> R {
         let ask = |t: &str| { self.asked.borrow_mut().push(t.to_string()); self.stash.get() };
         let trust = |t: &str| { self.trusted.borrow_mut().push(t.to_string()); self.trust.get() };
         let confirm = |tail: &str, ok: &str, cancel: &str, text: &str| {
@@ -124,6 +128,7 @@ impl Fixture {
             confirm: &confirm,
             undo,
             key,
+            git_dir,
         })
     }
 }

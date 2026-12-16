@@ -58,7 +58,7 @@ button{font:inherit;color:inherit}
 /* larger than the other toolbar buttons: the repo's main actions */
 .tb-mid .icon-btn{width:36px;height:36px;margin:-3px 0}
 .tb-mid svg{width:19px;height:19px}
-.tb-mid #fetchBtn .spin{width:15px;height:15px}
+.tb-mid #fetchBtn .spin,.tb-mid #pullBtn .spin{width:15px;height:15px}
 .repo{display:flex;flex-direction:column;line-height:1.25;min-width:0}
 .repo .lbl{font-size:11px;color:var(--text-3)}
 .repo .val{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px}
@@ -417,10 +417,22 @@ dialog.modal::backdrop{background:rgba(10,14,20,.55)}
 .d-file .dir,.d-file .from{color:var(--text-3)}
 .d-file .ns{flex:none;display:flex;gap:6px;font-variant-numeric:tabular-nums}
 
-/* fetch (toolbar button, ahead/behind, output drawer) */
+/* merge in progress (WIP card): each conflict gets its choices on a line of its own */
+.d-file.m-conf{flex-wrap:wrap}
+.m-acts{flex-basis:100%;display:flex;flex-wrap:wrap;gap:4px;padding:2px 0 4px 24px}
+.m-acts .btn{max-width:14em;overflow:hidden;text-overflow:ellipsis}
+.m-acts .btn[aria-disabled="true"],.m-btns .btn[aria-disabled="true"]{opacity:.55;cursor:default}
+.m-box{display:flex;flex-direction:column;gap:6px;margin-top:12px}
+.m-label{font-size:12px;font-weight:600;color:var(--text-2)}
+.m-msg{width:100%;min-height:64px;resize:vertical;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font:12px/1.45 ui-monospace,'SF Mono','Cascadia Code',Menlo,Consolas,monospace}
+.m-msg:focus{outline:none;border-color:var(--accent)}
+.m-btns{display:flex;gap:6px}
+.df-sides{margin-bottom:0}
+
+/* fetch and pull (toolbar buttons, ahead/behind, output drawer) */
 .br-row{display:flex;align-items:baseline;gap:6px;min-width:0}
 .ab{font-size:12px;color:var(--text-2);white-space:nowrap;font-variant-numeric:tabular-nums}
-#fetchBtn[aria-disabled="true"],#branchBtn[aria-disabled="true"],#refreshBtn[aria-disabled="true"]{opacity:.55;cursor:default}
+#fetchBtn[aria-disabled="true"],#pullBtn[aria-disabled="true"],#branchBtn[aria-disabled="true"],#refreshBtn[aria-disabled="true"]{opacity:.55;cursor:default}
 #refreshBtn[aria-disabled="true"]:hover{border-color:var(--border)}
 /* no background or border; a light fill on hover (none while off) */
 .btn.ghost{background:transparent;border-color:transparent}
@@ -428,10 +440,10 @@ dialog.modal::backdrop{background:rgba(10,14,20,.55)}
 .btn.ghost[aria-disabled="true"]:hover{background:transparent}
 /* High Contrast drops the hover fill: keep a visible button edge */
 @media (forced-colors:active){.btn.ghost{border-color:ButtonText}}
-#fetchBtn.running{opacity:1}
-#fetchBtn .spin{display:none;width:12px;height:12px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:spin .8s linear infinite}
-#fetchBtn.running .spin{display:inline-block}
-#fetchBtn.running .fetch-icon{display:none}
+#fetchBtn.running,#pullBtn.running{opacity:1}
+#fetchBtn .spin,#pullBtn .spin{display:none;width:12px;height:12px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:spin .8s linear infinite}
+#fetchBtn.running .spin,#pullBtn.running .spin{display:inline-block}
+#fetchBtn.running .fetch-icon,#pullBtn.running .pull-icon{display:none}
 @keyframes spin{to{transform:rotate(360deg)}}
 .out{flex:none;display:flex;flex-direction:column;min-height:0;background:var(--panel);border-top:1px solid var(--border)}
 .out-bar{display:flex;align-items:center;gap:6px;height:26px;padding:0 12px;border:0;background:transparent;font-size:12px;font-weight:500;color:var(--text-2);cursor:pointer;text-align:left;min-width:0}
@@ -448,4 +460,4 @@ dialog.modal::backdrop{background:rgba(10,14,20,.55)}
 .out-item.fail .out-st{color:var(--del)}
 .out-sum{margin-top:2px;color:var(--text)}
 .out-err{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-2);font-size:11.5px}
-@media (prefers-reduced-motion:reduce){#fetchBtn .spin,.tab-spin,.tab-busy .spin{animation:none}.out-chev{transition:none}}
+@media (prefers-reduced-motion:reduce){#fetchBtn .spin,#pullBtn .spin,.tab-spin,.tab-busy .spin{animation:none}.out-chev{transition:none}}

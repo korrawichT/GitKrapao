@@ -13,6 +13,8 @@ use tauri_plugin_dialog::DialogExt;
 
 mod create;
 mod fetch;
+mod merge;
+mod pull;
 mod refedit;
 mod switch;
 #[cfg(test)]
@@ -201,7 +203,7 @@ struct AppState {
     stream: Mutex<Option<Stream>>,
     next_gen: AtomicU64,
     dirs: Mutex<HashMap<String, GitDirs>>,
-    /// Operations (fetch, switch, create, rename, delete, undo) running, by lock key (GitDirs::lock_key): one per repo.
+    /// Operations (fetch, pull, switch, create, rename, delete, undo) running, by lock key (GitDirs::lock_key): one per repo.
     busy_repos: fetch::OpRegistry,
     /// The last deleted branch or tag per repo, for Undo (the page holds only its token).
     undo: refedit::UndoStore,
@@ -792,6 +794,9 @@ struct WorkFile {
     unstaged: String,
     /// Unmerged path (merge conflict).
     conflict: bool,
+    /// git's code for a conflict (UU, AA, DU, UD, AU, UA, DD): D on the left
+    /// means our side deleted the file, on the right theirs did. Empty otherwise.
+    unmerged: String,
 }
 
 #[derive(Serialize)]
@@ -801,6 +806,8 @@ struct WorkStatus {
     files: Vec<WorkFile>,
     /// Number of changed paths; can exceed `files.len()` (see MAX_FILES).
     total: usize,
+    /// A merge (or a rebase, cherry-pick or revert) this work tree is in the middle of.
+    in_progress: Option<merge::InProgress>,
 }
 
 /// Parses `git status --porcelain=v2 -z`. Records are NUL-separated:
@@ -829,9 +836,9 @@ fn parse_status(out: &[u8]) -> WorkStatus {
         let old_path = if kind == 2 { recs.next().map(|p| String::from_utf8_lossy(p).into_owned()) } else { None };
         let xy: Vec<char> = f[1].chars().collect();
         let file = match kind {
-            4 => WorkFile { path, old_path, staged: String::new(), unstaged: "?".into(), conflict: false },
-            3 => WorkFile { path, old_path, staged: String::new(), unstaged: String::new(), conflict: true },
-            _ if xy.len() == 2 => WorkFile { path, old_path, staged: side(xy[0]), unstaged: side(xy[1]), conflict: false },
+            4 => WorkFile { path, old_path, staged: String::new(), unstaged: "?".into(), conflict: false, unmerged: String::new() },
+            3 => WorkFile { path, old_path, staged: String::new(), unstaged: String::new(), conflict: true, unmerged: f[1].to_string() },
+            _ if xy.len() == 2 => WorkFile { path, old_path, staged: side(xy[0]), unstaged: side(xy[1]), conflict: false, unmerged: String::new() },
             _ => continue,
         };
         total += 1;
@@ -839,7 +846,7 @@ fn parse_status(out: &[u8]) -> WorkStatus {
             files.push(file);
         }
     }
-    WorkStatus { files, total }
+    WorkStatus { files, total, in_progress: None }
 }
 
 /// Uncommitted changes for the WIP row. This is the one command that looks
@@ -847,10 +854,12 @@ fn parse_status(out: &[u8]) -> WorkStatus {
 /// GIT_OPTIONAL_LOCKS=0 stops status from refreshing the index file, and
 /// core.fsmonitor=false stops it from starting a file-monitor program.
 /// Clean filters the user configured (git-lfs, for example) can still run
-/// on files whose timestamps changed, as with any `git status`.
+/// on files whose timestamps changed, as with any `git status`. A merge in
+/// progress is read from this work tree's own git dir.
 #[tauri::command]
-async fn work_status(path: String) -> Result<WorkStatus, String> {
+async fn work_status(path: String, state: State<'_, AppState>) -> Result<WorkStatus, String> {
     let repo = PathBuf::from(&path);
+    let git_dir = dirs_for(&state, &path)?.git_dir;
     tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = git_command(
             &repo,
@@ -865,11 +874,11 @@ async fn work_status(path: String) -> Result<WorkStatus, String> {
             let err = String::from_utf8_lossy(&out.stderr);
             // A bare repository has no work tree, so nothing is in progress.
             if err.contains("work tree") {
-                return Ok(WorkStatus { files: vec![], total: 0 });
+                return Ok(WorkStatus { files: vec![], total: 0, in_progress: None });
             }
             return Err(err.trim().to_string());
         }
-        Ok(parse_status(&out.stdout))
+        Ok(WorkStatus { in_progress: merge::read_in_progress(&git_dir), ..parse_status(&out.stdout) })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -964,14 +973,41 @@ fn untracked_patch(root: &Path, rel: &str) -> Result<FileDiff, String> {
     Ok(FileDiff { patch, truncated })
 }
 
+/// A conflicted file: our version (stage 2) against theirs (stage 3), or
+/// the common base (stage 1) against the side that kept a file the other
+/// deleted. No external diff or textconv, as everywhere.
+fn conflict_patch(repo: &Path, file: &str, u: &str) -> Result<FileDiff, String> {
+    let stages = merge::unmerged(repo, Some(file), &[])?.into_iter().find(|(p, _)| p == file).map(|(_, s)| s);
+    let Some([base, ours, theirs]) = stages else { return Err(format!("{file} has no conflict")) };
+    let (a, b) = match (base.is_some(), ours.is_some(), theirs.is_some()) {
+        (_, true, true) => (2, 3),
+        (true, false, true) => (1, 3),
+        (true, true, false) => (1, 2),
+        _ => return Err(format!("only one side has {file}; there is nothing to compare")),
+    };
+    let (left, right) = (format!(":{a}:{file}"), format!(":{b}:{file}"));
+    let mut cmd = git_command(repo, &["-c", "core.fsmonitor=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", u, &left, &right]);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    let out = output_within(cmd, Duration::from_secs(30), "git took too long to make this diff.")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "git exited with an error.".into() } else { err });
+    }
+    let (patch, truncated) = cap_text(out.stdout, MAX_DIFF_BYTES);
+    Ok(FileDiff { patch, truncated })
+}
+
 /// One file's diff. kind: "commit" (also a stash: against its first parent,
 /// like the detail card), "staged" (index against HEAD), "unstaged" (work
-/// tree against the index) or "untracked".
+/// tree against the index), "untracked" or "conflict" (the two sides).
 fn file_diff_in(repo: &Path, kind: &str, sha: Option<&str>, file: &str, old_file: Option<&str>, context: u32) -> Result<FileDiff, String> {
     if kind == "untracked" {
         return untracked_patch(repo, file);
     }
     let u = format!("-U{}", context.min(1_000_000));
+    if kind == "conflict" {
+        return conflict_patch(repo, file, &u);
+    }
     // Literal pathspecs: a file named "[a].txt" must not also match "a.txt".
     let mut args: Vec<&str> = vec!["--literal-pathspecs", "-c", "core.fsmonitor=false"];
     match kind {
@@ -1506,7 +1542,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pick_repo, open_repo, start_history, stop_history, history_page, sync_history, commit_detail, file_diff, branch_tracking, work_status, list_stashes, pull_requests, open_url, repo_fingerprint, fetch::fetch, fetch::list_remotes, switch::switch_branch, create::create_branch, create::create_tag, refedit::rename_branch, refedit::delete_branch, refedit::delete_tag, refedit::restore_ref])
+        .invoke_handler(tauri::generate_handler![pick_repo, open_repo, start_history, stop_history, history_page, sync_history, commit_detail, file_diff, branch_tracking, work_status, list_stashes, pull_requests, open_url, repo_fingerprint, fetch::fetch, fetch::list_remotes, pull::pull, switch::switch_branch, merge::merge_branch, merge::resolve_conflict, merge::commit_merge, merge::abort_merge, create::create_branch, create::create_tag, refedit::rename_branch, refedit::delete_branch, refedit::delete_tag, refedit::restore_ref])
         .build(tauri::generate_context!())
         .expect("error while building GitKrapao")
         .run(|app, event| {
@@ -1662,6 +1698,8 @@ mod tests {
             ("ไฟล์ ใหม่.txt", None, "", "?", false),
         ]);
         assert_eq!(w.total, 8);
+        assert_eq!(w.files[5].unmerged, "UU", "git's code for the conflict");
+        assert!(w.files.iter().filter(|f| !f.conflict).all(|f| f.unmerged.is_empty()));
         assert_eq!(parse_status(b"").total, 0);
     }
 
