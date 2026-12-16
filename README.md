@@ -72,7 +72,7 @@ On macOS use `⌘` instead of `Ctrl`, except for `Ctrl Tab` / `Ctrl Shift Tab`.
 
 ### Requirements (Windows)
 
-- Git, Node.js 18+ and [pnpm](https://pnpm.io/installation)
+- Git, Node.js 22+ and [pnpm](https://pnpm.io/installation)
 - Rust via [rustup](https://rustup.rs)
 - Visual Studio Build Tools with the **"Desktop development with C++"** workload and a Windows SDK
 
